@@ -1,7 +1,7 @@
 local M = require "simpleclass.m" ---@class M
 
-local type, next, getmetatable, setmetatable, rawset, error
-    = type, next, getmetatable, setmetatable, rawset, error
+local type, next, getmetatable, setmetatable
+    = type, next, getmetatable, setmetatable
 
 local rawgetmt = debug and debug.getmetatable or getmetatable
 local rawsetmt = debug and debug.setmetatable or setmetatable

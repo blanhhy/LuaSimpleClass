@@ -37,9 +37,9 @@ if getinfo and getlocal then
 end
 
 ---@class (exact) M.super : super<class, object>
----@field [1] object|class
----@field [2] class
----@field [3] function?
+---@field [1] class        # cls
+---@field [2] class|object # obj
+---@field [3] function?    # method
 
 local Super = {
     __mode  = "v", -- 不应影响被代理对象和方法的生命周期
@@ -61,10 +61,6 @@ local Super = {
         or  ("super<%s, %s>"):format(p[1], p[2])
     end
 }
-
--- 1: cls
--- 2: obj
--- 3: method
 
 ---To call superclass methods  
 ---eg: `super(cls, self):__init()`
