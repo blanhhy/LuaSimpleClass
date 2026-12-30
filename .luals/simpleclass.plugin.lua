@@ -458,6 +458,7 @@ local function parseMethods(body, aliasNames)
         else
 
         local commentLines = {}
+        local docLines = {}
         local ci = i - 1
         while ci >= 1 do
             while ci >= 1 and (body:sub(ci, ci) == ' ' or body:sub(ci, ci) == '\t') do
@@ -476,6 +477,12 @@ local function parseMethods(body, aliasNames)
                     -- ---@field 已被前进扫描收集为类字段声明，不再挂到方法/字段的 docs 上
                 elseif line:match('^%s*---') then
                     table.insert(commentLines, 1, tline)
+                    table.insert(docLines, 1, {
+                        text = tline,
+                        start = lineStart,
+                        finish = lineEnd,
+                        indent = line:match('^[ \t]*') or '',
+                    })
                 else
                     break
                 end
@@ -610,6 +617,7 @@ local function parseMethods(body, aliasNames)
                 params = params,
                 body = funcBody,
                 docs = commentLines,
+                docLines = docLines,
                 kind = kind,
                 operatorName = operatorName,
                 isMeta = kind == 'meta',
@@ -917,7 +925,9 @@ local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnTyp
     local docs = {}
     local receiverName = getFirstParamName(method.params) or 'self'
     for _, line in ipairs(method.docs or {}) do
-        if not (skipReturn and line:match('^%-%-%-@return%s')) then
+        if not (skipReturn and (line:match('^%-%-%-@return%s')
+            or line:match('^%-%-%-@return$')
+            or line:match('^%-%-%-@type%s'))) then
             if line:match('^%-%-%-@overload%s') then
                 line = pl_normalizeOverloadLine(
                     line, receiverName, receiverType, overloadReturnType)
@@ -1462,6 +1472,80 @@ local function pl_inferredParamDocs(method, fieldTypes, classmeta, allmeta)
     return docs
 end
 
+-- Force the source `new` declaration to declare a single return of its own
+-- class.  Rewriting the original docs keeps the declaration honest and lets
+-- LuaLS's built-in `return-type-mismatch`, `missing-return` and
+-- `missing-return-value` diagnostics check the original constructor body.
+local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, method)
+    if not method then return end
+
+    local fieldAbs = braceStart + method.sourceStart
+    local lineStart = fieldAbs
+    while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1) ~= '\n' do
+        lineStart = lineStart - 1
+    end
+    local beforeField = text:sub(lineStart, fieldAbs - 1)
+    local fieldOnOwnLine = beforeField:match('^[ \t]*$') ~= nil
+    local fieldIndent = beforeField:match('^[ \t]*') or ''
+    if not fieldOnOwnLine and fieldIndent == '' then
+        fieldIndent = '    '
+    end
+    local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
+
+    local docLines = method.docLines or {}
+    if #docLines > 0 then
+        local receiverName = getFirstParamName(method.params) or 'self'
+        local hasReturnDoc = false
+        local replacements = {}
+        for idx, dl in ipairs(docLines) do
+            local line = dl.text
+            local replacement
+            if line:match('^%-%-%-@return%s')
+            or line:match('^%-%-%-@return%s*$') then
+                if hasReturnDoc then
+                    replacement = '---'
+                else
+                    hasReturnDoc = true
+                    replacement = '---@return ' .. className
+                end
+            elseif line:match('^%-%-%-@overload%s') then
+                replacement = pl_normalizeOverloadLine(
+                    line, receiverName, className .. '.class', className)
+            elseif line:match('^%-%-%-@type%s') then
+                replacement = '---'
+            end
+            replacements[idx] = replacement or line
+        end
+        for idx, dl in ipairs(docLines) do
+            if replacements[idx] ~= dl.text then
+                local abs = braceStart + dl.start
+                diffs[#diffs + 1] = {
+                    start  = abs,
+                    finish = braceStart + dl.finish,
+                    text   = dl.indent .. replacements[idx],
+                }
+            end
+        end
+
+        if not hasReturnDoc then
+            diffs[#diffs + 1] = {
+                start  = fieldAbs,
+                finish = fieldAbs - 1,
+                text   = insertPrefix
+                    .. '---@return ' .. className .. '\n' .. fieldIndent,
+            }
+        end
+    else
+        diffs[#diffs + 1] = {
+            start  = fieldAbs,
+            finish = fieldAbs - 1,
+            text   = insertPrefix
+                .. '---@return ' .. className .. '\n'
+                .. fieldIndent,
+        }
+    end
+end
+
 ---@class diff
 ---@field start  integer
 ---@field finish integer
@@ -1742,32 +1826,29 @@ function OnSetText(uri, text)
                 classmeta.newSource = newSource
 
                 if newMethod then
+                    pl_rewriteNewSourceDocs(diffs, text, className, braceStart, newMethod)
                     local paramStr = stripFirstParam(newMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        newMethod, className .. '.class', nil, className)) do
+                        newMethod, className .. '.class', true, className)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(newMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    if not pl_methodReturn(newMethod.docs) then
-                        out[#out + 1] = '---@return ' .. className
-                    end
+                    out[#out + 1] = '---@return ' .. className
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
                         className, newMethod, className .. '.class')
                 elseif initMethod then
                     local paramStr = stripFirstParam(initMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        initMethod, className .. '.class', nil, className)) do
+                        initMethod, className .. '.class', true, className)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(initMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    if not pl_methodReturn(initMethod.docs) then
-                        out[#out + 1] = '---@return ' .. className
-                    end
+                    out[#out + 1] = '---@return ' .. className
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
                         className, initMethod, className .. '.class')
