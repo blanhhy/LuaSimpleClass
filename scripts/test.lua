@@ -36,11 +36,12 @@ for i = 1, #arg do
 end
 if #selected == 0 then selected = {'runtime', 'luals'} end
 
-local realExit = os.exit
+local exit = os.exit
 local exitCodes = {}
 ---@diagnostic disable-next-line: duplicate-set-field
 function os.exit(code)
     exitCodes[#exitCodes + 1] = code or 0
+    error(exit, 0)
 end
 
 for _, name in ipairs(selected) do
@@ -48,14 +49,14 @@ for _, name in ipairs(selected) do
         and 'Running SimpleClass runtime test...'
         or 'Running LuaLS plugin test...')
     local ok, err = pcall(dofile, suites[name])
-    if not ok then
+    if not ok and err ~= exit then
         exitCodes[#exitCodes + 1] = 1
         io.stderr:write(tostring(err) .. '\n')
     end
 end
 
-os.exit = realExit
+os.exit = exit
 for _, code in ipairs(exitCodes) do
-    if code ~= 0 then realExit(code); return end
+    if code ~= 0 then exit(code); return end
 end
-realExit(0)
+exit(0)

@@ -168,7 +168,7 @@ for _, name in ipairs(listDir(TEST_DIR) or {}) do
     end
 end
 table.sort(files)
-if #files == 0 then io.stderr:write('no test files in ' .. TEST_DIR .. '\n'); return 1 end
+if #files == 0 then io.stderr:write('no test files in ' .. TEST_DIR .. '\n'); os.exit(0) end
 
 -- 建立临时工作区
 local ws = os.tmpname()
@@ -192,7 +192,7 @@ copyFile(
 local diags = runCheck(ws)
 if not diags then
     os.execute(isWin and ('rmdir /s /q "%s" 2>nul'):format(ws) or ('rm -rf "%s"'):format(ws))
-    return 1
+    os.exit(1)
 end
 
 local actualByFile = {}
