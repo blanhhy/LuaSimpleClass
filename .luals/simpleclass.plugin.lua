@@ -2418,19 +2418,26 @@ end
 -- markVirtual 标记保证不污染高亮。
 -- 注：parser.luadoc / parser.guide 是 LuaLS 内部模块，用 pcall + ok_ 兜底，缺省时静默降级。
 
----构造一个虚拟的短注释节点
+---构造虚拟短注释、绑定到指定源节点，并可选加入绑定组
+---@param ast table
+---@param src table 目标源节点
 ---@param t string   注释标签，如 "param"
 ---@param value string 注释内容
 ---@param pos integer
----@return table
-local function pl_buildComment(t, value, pos)
-    return {
+---@param group? table 成功绑定后的文档组
+---@return table?
+local function pl_addDoc(ast, src, t, value, pos, group)
+    local doc = luadoc.buildAndBindDoc(ast, src, {
         type    = 'comment.short',
         start   = pos,
         finish  = pos,
         text    = '-@' .. t .. ' ' .. value,
         virtual = true,
-    }
+    }, group)
+    if doc and group then
+        group[#group + 1] = doc
+    end
+    return doc
 end
 
 -- LuaLS treats `---@param self Class` as a type reference only.  Bind a
@@ -2440,11 +2447,7 @@ local function pl_bindClassToParam(ast, param, classname)
     if not param or not classname then
         return
     end
-    local doc = luadoc.buildAndBindDoc(
-        ast,
-        param,
-        pl_buildComment('class', classname, param.start - 1)
-    )
+    local doc = pl_addDoc(ast, param, 'class', classname, param.start - 1)
     if not doc then
         return
     end
@@ -2478,11 +2481,7 @@ local function pl_bindCreatedInstance(ast, source, classname)
     or guide.getKeyName(callee) ~= 'new' then
         return
     end
-    luadoc.buildAndBindDoc(
-        ast,
-        source,
-        pl_buildComment('class', classname, source.start - 1)
-    )
+    pl_addDoc(ast, source, 'class', classname, source.start - 1)
 end
 
 ---沿 callee 链向上解析 class 调用，取回类名（即 `class "Name"` 中的 Name）
@@ -2549,15 +2548,10 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                     instanceType = classname .. '<' .. table.concat(classmeta.genericNames, ', ') .. '>'
                 end
                 local docGroup
-                local function addDoc(comment)
-                    local doc = luadoc.buildAndBindDoc(ast, value, comment, docGroup)
-                    if doc and docGroup then
-                        docGroup[#docGroup + 1] = doc
-                    end
-                end
                 if hasClassGenerics and method.kind ~= 'static' and method.kind ~= 'class' then
                     docGroup = {}
-                    addDoc(pl_buildComment('generic', table.concat(classmeta.genericNames, ', '), value.start - 1))
+                    pl_addDoc(ast, value, 'generic',
+                        table.concat(classmeta.genericNames, ', '), value.start - 1, docGroup)
                 end
                 local methodInfo = pl_methodInfo(method, classname, instanceType)
                 local receiverType = methodInfo.receiverType
@@ -2575,13 +2569,15 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                     local p = value.args[j]
                     local key = guide.getKeyName(p)
                     if receiverType and key == receiverName then
-                        addDoc(pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
+                        pl_addDoc(ast, value, 'param',
+                            ('%s %s'):format(receiverName, receiverType), p.start - 1, docGroup)
                         pl_bindClassToParam(ast, p, receiverType)
                     end
                     if inferred then
                         local typ = key and inferred[key]
                         if typ then
-                            addDoc(pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
+                            pl_addDoc(ast, value, 'param',
+                                ('%s %s'):format(key, typ), p.start - 1, docGroup)
                         end
                     end
                 end
