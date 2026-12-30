@@ -102,19 +102,28 @@ local function findBraceEnd(text, startPos)
 end
 
 -- 若 collect 提供，则把类体表层出现的单行 `---@field ...` 注释收集为类字段声明（透传至 ---@class 块）
-local function skipCommentsAndWhitespace(body, i, collect)
+local function skipCommentsAndWhitespace(body, i, collect, generics)
     local n = #body
     while i <= n do
         local c = body:sub(i, i)
         if c:match('%s') or c == ';' or c == ',' then
             i = i + 1
         elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
-            if collect then
+            if collect or generics then
                 local cl = body:sub(i)
                 local ce = cl:find('\n', 1, true) or (#cl + 1)
                 local lineTxt = (cl:sub(1, ce - 1)):gsub('^%s+', '')
-                if lineTxt:match('^%-%-%-@field') then
+                if collect and lineTxt:match('^%-%-%-@field') then
                     collect[#collect + 1] = lineTxt
+                elseif generics and lineTxt:match('^%-%-%-@generic%s') then
+                    local lineStart = i
+                    while lineStart > 1 and body:sub(lineStart - 1, lineStart - 1) ~= '\n' do
+                        lineStart = lineStart - 1
+                    end
+                    generics[#generics + 1] = {
+                        text = lineTxt,
+                        start = lineStart,
+                    }
                 end
             end
             i = skipComment(body, i)
@@ -414,12 +423,13 @@ local function parseMethods(body, aliasNames)
     local methods = {}
     local fields = {}
     local declareFields = {}
+    local classGenerics = {}
     local aliases = {}
     local declaredProperties = {}
     local n = #body
     local i = 1
     while i <= n do
-        i = skipCommentsAndWhitespace(body, i, declareFields)
+        i = skipCommentsAndWhitespace(body, i, declareFields, classGenerics)
         if i > n then break end
 
         local aliasEntry, aliasEnd = parseAliasEntry(body, i, aliasNames or {})
@@ -474,7 +484,8 @@ local function parseMethods(body, aliasNames)
                 local line = body:sub(lineStart, lineEnd)
                 local tline = line:gsub('^%s+', '')
                 if tline:match('^%-%-%-@field') then
-                    -- ---@field 已被前进扫描收集为类字段声明，不再挂到方法/字段的 docs 上
+                    -- ---@field 属于类字段声明而非函数文档，并截断其上方注解
+                    break
                 elseif line:match('^%s*---') then
                     table.insert(commentLines, 1, tline)
                     table.insert(docLines, 1, {
@@ -643,7 +654,27 @@ local function parseMethods(body, aliasNames)
         end
     end
     end
-    return methods, fields, declareFields, aliases, declaredProperties
+
+    -- 只把顶层、且未附着于普通成员方法的 @generic 视为类级泛型声明。
+    local methodGenericStarts = {}
+    for _, method in ipairs(methods) do
+        for _, dl in ipairs(method.docLines or {}) do
+            if dl.text:match('^%-%-%-@generic%s') or dl.text:match('^%-%-%-@generic$') then
+                methodGenericStarts[dl.start] = true
+            end
+        end
+    end
+    local explicitGenerics = {}
+    for _, entry in ipairs(classGenerics) do
+        if type(entry) == 'table' then
+            if not methodGenericStarts[entry.start] then
+                explicitGenerics[#explicitGenerics + 1] = entry.text
+            end
+        else
+            explicitGenerics[#explicitGenerics + 1] = entry
+        end
+    end
+    return methods, fields, declareFields, aliases, declaredProperties, explicitGenerics
 end
 
 local function stripFirstParam(params)
@@ -865,10 +896,11 @@ local function pl_paramNames(params)
 end
 
 local function pl_overloadParts(line)
-    local funStart = line:find('fun%s*%(')
+    local funStart = line:find('fun', 1, true)
     if not funStart then return nil end
-    local open = line:find('%(', funStart)
-    local close = open and findMatchingParen(line, open)
+    local open = line:find('(', funStart + 3, true)
+    if not open then return nil end
+    local close = findMatchingParen(line, open)
     if not close then return nil end
     local params = line:sub(open + 1, close - 1)
     local ret = line:sub(close + 1):match('^%s*:%s*(.-)%s*$')
@@ -913,9 +945,12 @@ local function pl_normalizeOverloadLine(line, receiverName, receiverType, overlo
     end
     local normalized = first
     if rest ~= '' then normalized = normalized .. ', ' .. rest end
-    local funStart = line:find('fun%s*%(')
-    local open = line:find('%(', funStart)
+    local funStart = line:find('fun', 1, true)
+    if not funStart then return line end
+    local open = line:find('(', funStart + 3, true)
+    if not open then return line end
     local close = findMatchingParen(line, open)
+    if not close then return line end
     local prefix = line:sub(1, open)
     ret = overloadReturnType or ret
     return prefix .. normalized .. ')' .. (ret and ': ' .. ret or '')
@@ -939,7 +974,12 @@ local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnTyp
 end
 
 -- Emit a callable type for the constructor without its receiver parameter.
-local function pl_constructorAlias(className, method, receiverType)
+local function pl_constructorAlias(className, method, receiverType, returnType, genericNames)
+    returnType = returnType or className
+    local funGeneric = ''
+    if genericNames and #genericNames > 0 then
+        funGeneric = '<' .. table.concat(genericNames, ', ') .. '>'
+    end
     local params = method and stripFirstParam(method.params) or ''
     local names = pl_paramNames(params)
     local documented = {}
@@ -985,19 +1025,19 @@ local function pl_constructorAlias(className, method, receiverType)
                 if firstName == 'self' or firstName == 'cls' then
                     overloadParams = rest
                 end
-                overloads[#overloads + 1] = '---| fun('
-                    .. overloadParams .. '): ' .. className
+                overloads[#overloads + 1] = '---| fun' .. funGeneric .. '('
+                    .. overloadParams .. '): ' .. returnType
             end
         end
     end
 
     if #overloads == 0 then
-        return '---@alias ' .. className .. '.constructor fun('
-            .. baseParams .. '): ' .. className
+        return '---@alias ' .. className .. '.constructor fun' .. funGeneric
+            .. '(' .. baseParams .. '): ' .. returnType
     end
     local out = {
         '---@alias ' .. className .. '.constructor',
-        '---| fun(' .. baseParams .. '): ' .. className,
+        '---| fun' .. funGeneric .. '(' .. baseParams .. '): ' .. returnType,
     }
     for _, line in ipairs(overloads) do out[#out + 1] = line end
     return table.concat(out, '\n')
@@ -1476,7 +1516,7 @@ end
 -- class.  Rewriting the original docs keeps the declaration honest and lets
 -- LuaLS's built-in `return-type-mismatch`, `missing-return` and
 -- `missing-return-value` diagnostics check the original constructor body.
-local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, method)
+local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method)
     if not method then return end
 
     local fieldAbs = braceStart + method.sourceStart
@@ -1506,11 +1546,11 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
                     replacement = '---'
                 else
                     hasReturnDoc = true
-                    replacement = '---@return ' .. className
+                    replacement = '---@return ' .. returnType
                 end
             elseif line:match('^%-%-%-@overload%s') then
                 replacement = pl_normalizeOverloadLine(
-                    line, receiverName, className .. '.class', className)
+                    line, receiverName, className .. '.class', returnType)
             elseif line:match('^%-%-%-@type%s') then
                 replacement = '---'
             end
@@ -1532,7 +1572,7 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
                 start  = fieldAbs,
                 finish = fieldAbs - 1,
                 text   = insertPrefix
-                    .. '---@return ' .. className .. '\n' .. fieldIndent,
+                    .. '---@return ' .. returnType .. '\n' .. fieldIndent,
             }
         end
     else
@@ -1540,10 +1580,105 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
             start  = fieldAbs,
             finish = fieldAbs - 1,
             text   = insertPrefix
-                .. '---@return ' .. className .. '\n'
+                .. '---@return ' .. returnType .. '\n'
                 .. fieldIndent,
         }
     end
+end
+
+local function pl_genericNames(lines)
+    local names = {}
+    local seen = {}
+    local function add(name)
+        if name and name ~= '' and not seen[name] then
+            seen[name] = true
+            names[#names + 1] = name
+        end
+    end
+    for _, line in ipairs(lines or {}) do
+        local rest = line:match('^%-%-%-@generic%s+(.+)$')
+        if rest then
+            local i = 1
+            local n = #rest
+            while i <= n do
+                while i <= n and rest:sub(i, i):match('[%s,]') do
+                    i = i + 1
+                end
+                if i > n then break end
+                local name = rest:match('^([%a_][%w_]*)', i)
+                if not name then break end
+                add(name)
+                i = i + #name
+                local depth = 0
+                while i <= n do
+                    local ch = rest:sub(i, i)
+                    if ch == '(' or ch == '[' or ch == '{' or ch == '<' then
+                        depth = depth + 1
+                    elseif ch == ')' or ch == ']' or ch == '}' or ch == '>' then
+                        if depth > 0 then depth = depth - 1 end
+                    elseif ch == ',' and depth == 0 then
+                        i = i + 1
+                        break
+                    end
+                    i = i + 1
+                end
+            end
+        end
+    end
+    return names
+end
+
+-- 顶层没有独立类级声明时，从构造器文档中提取“实际被使用”的泛型符号作为
+-- 类泛型；构造器多出的未使用泛型（例如仅出现在 @generic 行里的临时符号）
+-- 仍保留为构造器方法级泛型。
+local function pl_resolveClassGenerics(classGenerics, methods, declareFields)
+    local explicit = pl_genericNames(classGenerics)
+    if #explicit > 0 then return explicit end
+
+    local ctor = nil
+    for _, m in ipairs(methods) do
+        if m.kind == 'new' then ctor = m; break end
+    end
+    if not ctor then
+        for _, m in ipairs(methods) do
+            if m.kind == 'init' then ctor = m; break end
+        end
+    end
+    if not ctor then return {} end
+
+    local declared = pl_genericNames(ctor.docs)
+    if #declared == 0 then return {} end
+
+    local typeLines = {}
+    for _, line in ipairs(ctor.docs or {}) do
+        if not line:match('^%-%-%-@generic%s') and not line:match('^%-%-%-@generic$') then
+            typeLines[#typeLines + 1] = line
+        end
+    end
+    for _, df in ipairs(declareFields or {}) do
+        typeLines[#typeLines + 1] = df
+    end
+
+    local used = {}
+    local usedCount = 0
+    for _, name in ipairs(declared) do
+        local found = false
+        for _, line in ipairs(typeLines) do
+            for word in line:gmatch('[%a_][%w_]*') do
+                if word == name then
+                    found = true
+                    break
+                end
+            end
+            if found then break end
+        end
+        if found then
+            used[#used + 1] = name
+            usedCount = usedCount + 1
+        end
+    end
+    if usedCount > 0 then return used end
+    return declared
 end
 
 ---@class diff
@@ -1645,7 +1780,40 @@ function OnSetText(uri, text)
                         text = className .. ' = ',
                     }
                 end
-                local methods, fields, declareFields, aliases, declaredProperties = parseMethods(body, aliasNames)
+                local methods, fields, declareFields, aliases, declaredProperties, classGenerics = parseMethods(body, aliasNames)
+                local classGenericNames = pl_resolveClassGenerics(classGenerics, methods, declareFields)
+                local newMethod = nil
+                local initMethod = nil
+                for _, m in ipairs(methods) do
+                    if m.kind == 'new' then newMethod = m end
+                    if m.kind == 'init' then initMethod = m end
+                end
+                local newSource = newMethod or initMethod
+                local inheritedNewSource = false
+                if not newSource and parentName then
+                    local parentMeta = __sc_classmeta[uri][parentName]
+                    if parentMeta then
+                        newSource = parentMeta.newSource
+                        inheritedNewSource = newSource ~= nil
+                    end
+                end
+                local sourceGenerics = newSource and pl_genericNames(newSource.docs) or {}
+                local constructorGenericsValid = true
+                if #classGenericNames > 0 then
+                    local sourceGenericSet = {}
+                    for _, n in ipairs(sourceGenerics) do sourceGenericSet[n] = true end
+                    for _, n in ipairs(classGenericNames) do
+                        if not sourceGenericSet[n] then
+                            constructorGenericsValid = false
+                            break
+                        end
+                    end
+                end
+                local genericReturnType = className
+                if #classGenericNames > 0 and constructorGenericsValid then
+                    genericReturnType = className .. '<'
+                        .. table.concat(classGenericNames, ', ') .. '>'
+                end
                 local methodMeta = {}
                 local propertyMeta = {}
                 for propertyName in pairs(declaredProperties) do
@@ -1680,6 +1848,7 @@ function OnSetText(uri, text)
                     aliasInfo = aliasInfoMeta,
                 }
                 local classmeta = __sc_classmeta[uri][className]
+                classmeta.newSource = newSource
                 local parent = parentName or 'object'
                 local out = {}
 
@@ -1745,7 +1914,11 @@ function OnSetText(uri, text)
                 out[#out + 1] = '---@operator call:' .. className
                 out[#out + 1] = 'local ' .. className .. ' = {}'
                 -- 实例：X 继承父类实例 parent
-                local classLine = '---@class ' .. className .. ' : ' .. parent
+                local classLine = '---@class ' .. className
+                if #classGenericNames > 0 then
+                    classLine = classLine .. '<' .. table.concat(classGenericNames, ', ') .. '>'
+                end
+                classLine = classLine .. ' : ' .. parent
                 if implementsList and #implementsList > 0 then
                     classLine = classLine .. ', ' .. table.concat(implementsList, ', ')
                 end
@@ -1807,56 +1980,40 @@ function OnSetText(uri, text)
                     end
                 end
 
-                local newMethod = nil
-                local initMethod = nil
-                for _, m in ipairs(methods) do
-                    if m.kind == 'new' then newMethod = m end
-                    if m.kind == 'init' then initMethod = m end
-                end
-
-                local newSource = newMethod or initMethod
-                local inheritedNewSource = false
-                if not newSource and parentName then
-                    local parentMeta = __sc_classmeta[uri][parentName]
-                    if parentMeta then
-                        newSource = parentMeta.newSource
-                        inheritedNewSource = newSource ~= nil
-                    end
-                end
-                classmeta.newSource = newSource
-
                 if newMethod then
-                    pl_rewriteNewSourceDocs(diffs, text, className, braceStart, newMethod)
+                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod)
                     local paramStr = stripFirstParam(newMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        newMethod, className .. '.class', true, className)) do
+                        newMethod, className .. '.class', true, genericReturnType)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(newMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, newMethod, className .. '.class')
+                        className, newMethod, className .. '.class',
+                        genericReturnType, sourceGenerics)
                 elseif initMethod then
                     local paramStr = stripFirstParam(initMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        initMethod, className .. '.class', true, className)) do
+                        initMethod, className .. '.class', true, genericReturnType)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(initMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, initMethod, className .. '.class')
+                        className, initMethod, className .. '.class',
+                        genericReturnType, sourceGenerics)
                 else
                     local paramStr = newSource and stripFirstParam(newSource.params) or ''
                     if inheritedNewSource and newSource then
                         local sourceDocs = pl_methodDocs(
-                            newSource, className .. '.class', true, className)
+                            newSource, className .. '.class', true, genericReturnType)
                         local sourceParams = newSource.params or ''
                         local sourceInferred = newSource.inferred or {}
                         for _, docLine in ipairs(sourceDocs) do
@@ -1869,10 +2026,11 @@ function OnSetText(uri, text)
                             end
                         end
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, newSource, className .. '.class')
+                        className, newSource, className .. '.class',
+                        genericReturnType, sourceGenerics)
                 end
 
                 -- object:getClass() returns the concrete class object at runtime.
