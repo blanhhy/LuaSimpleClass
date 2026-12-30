@@ -2544,8 +2544,6 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
             end
             if method then
                 local hasClassGenerics = classmeta and classmeta.genericNames and #classmeta.genericNames > 0
-                local isGenericInstance = hasClassGenerics
-                    and method.kind ~= 'static' and method.kind ~= 'class' and method.kind ~= 'new'
                 local instanceType = classname
                 if hasClassGenerics then
                     instanceType = classname .. '<' .. table.concat(classmeta.genericNames, ', ') .. '>'
@@ -2563,16 +2561,27 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                 end
                 local methodInfo = pl_methodInfo(method, classname, instanceType)
                 local receiverType = methodInfo.receiverType
-                if receiverType then
-                    local receiverName = getFirstParamName(method.params)
-                    for j = 1, #value.args do
-                        local p = value.args[j]
-                        if guide.getKeyName(p) == receiverName then
-                            addDoc(pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
-                            if not isGenericInstance then
-                                pl_bindClassToParam(ast, p, receiverType)
-                            end
-                            break
+                local receiverName = receiverType and getFirstParamName(method.params) or nil
+                local inferred
+                if classmeta.fieldTypes then
+                    inferred = pl_inferredParamTypes(
+                        method,
+                        classmeta.fieldTypes,
+                        classmeta,
+                        __sc_classmeta[uri]
+                    )
+                end
+                for j = 1, #value.args do
+                    local p = value.args[j]
+                    local key = guide.getKeyName(p)
+                    if receiverType and key == receiverName then
+                        addDoc(pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
+                        pl_bindClassToParam(ast, p, receiverType)
+                    end
+                    if inferred then
+                        local typ = key and inferred[key]
+                        if typ then
+                            addDoc(pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
                         end
                     end
                 end
@@ -2589,22 +2598,6 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                             pl_bindCreatedInstance(ast, source, classname)
                         end
                     end)
-                end
-                if classmeta.fieldTypes then
-                    local inferred = pl_inferredParamTypes(
-                        method,
-                        classmeta.fieldTypes,
-                        classmeta,
-                        __sc_classmeta[uri]
-                    )
-                    for j = 1, #value.args do
-                        local p = value.args[j]
-                        local key = guide.getKeyName(p)
-                        local typ = key and inferred[key]
-                        if typ then
-                            addDoc(pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
-                        end
-                    end
                 end
             end
         end

@@ -223,3 +223,17 @@ class "GenericSourceDocs_gen" {
 local sourceDocs
 local taken = sourceDocs:take(1)
 wantInt(taken)
+
+-- Generic receivers keep the direct @class binding needed for field checks.
+class "GenericPrivate_gen" {
+    ---@generic T
+    ---@field private secret T
+
+    get = function(self)
+        return self.secret
+    end;
+}
+
+---@type GenericPrivate_gen<string>
+local genericPrivate
+wantStr(genericPrivate:get())
