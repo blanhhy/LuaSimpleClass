@@ -956,7 +956,63 @@ local function pl_normalizeOverloadLine(line, receiverName, receiverType, overlo
     return prefix .. normalized .. ')' .. (ret and ': ' .. ret or '')
 end
 
-local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType)
+local pl_genericNames
+local function pl_missingGenericNames(docs, classGenericNames)
+    if not classGenericNames or #classGenericNames == 0 then
+        return {}
+    end
+    local declared = {}
+    for _, name in ipairs(pl_genericNames(docs or {})) do
+        declared[name] = true
+    end
+    local missing = {}
+    for _, name in ipairs(classGenericNames) do
+        if not declared[name] then
+            missing[#missing + 1] = name
+        end
+    end
+    return missing
+end
+
+-- Add missing class-level generics to the docs of a source method (not `new`,
+-- whose docs are handled together with the forced @return rewrite).
+local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericNames)
+    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    if #missingGenerics == 0 then return end
+    local genericLine = '---@generic ' .. table.concat(missingGenerics, ', ')
+
+    local docLines = method.docLines or {}
+    if #docLines > 0 then
+        local dl = docLines[1]
+        local abs = braceStart + dl.start
+        diffs[#diffs + 1] = {
+            start  = abs,
+            finish = abs - 1,
+            text   = dl.indent .. genericLine .. '\n',
+        }
+        return
+    end
+
+    local fieldAbs = braceStart + method.sourceStart
+    local lineStart = fieldAbs
+    while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1) ~= '\n' do
+        lineStart = lineStart - 1
+    end
+    local beforeField = text:sub(lineStart, fieldAbs - 1)
+    local fieldOnOwnLine = beforeField:match('^[ \t]*$') ~= nil
+    local fieldIndent = beforeField:match('^[ \t]*') or ''
+    if not fieldOnOwnLine and fieldIndent == '' then
+        fieldIndent = '    '
+    end
+    local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
+    diffs[#diffs + 1] = {
+        start  = fieldAbs,
+        finish = fieldAbs - 1,
+        text   = insertPrefix .. genericLine .. '\n' .. fieldIndent,
+    }
+end
+
+local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType, classGenericNames)
     local docs = {}
     local receiverName = getFirstParamName(method.params) or 'self'
     for _, line in ipairs(method.docs or {}) do
@@ -969,6 +1025,10 @@ local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnTyp
             end
             docs[#docs + 1] = line
         end
+    end
+    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    if #missingGenerics > 0 then
+        table.insert(docs, 1, '---@generic ' .. table.concat(missingGenerics, ', '))
     end
     return docs
 end
@@ -1406,7 +1466,8 @@ end
 
 -- Derive class-dependent placement from the classification produced by
 -- parseMethods. This function must not reclassify the method.
-local function pl_methodInfo(method, classname)
+local function pl_methodInfo(method, classname, instanceType)
+    instanceType = instanceType or classname
     local kind = method.kind
     local first = getFirstParamName(method.params)
     local isClassOwner = kind == 'new'
@@ -1422,7 +1483,7 @@ local function pl_methodInfo(method, classname)
     elseif kind == 'class' then
         receiverType = classname .. '.class'
     else
-        receiverType = first and classname or nil
+        receiverType = first and instanceType or nil
     end
 
     return {
@@ -1436,7 +1497,7 @@ end
 
 -- An alias has two independent method identities: its exposed name decides
 -- the owner, while its target supplies the callable signature.
-local function pl_aliasMethodInfo(alias, target, classname)
+local function pl_aliasMethodInfo(alias, target, classname, instanceType)
     local name = alias.origin
     local first = target and getFirstParamName(target.params or '')
     local operatorName = PL_OP_FROM_META[name]
@@ -1455,7 +1516,7 @@ local function pl_aliasMethodInfo(alias, target, classname)
     local info = pl_methodInfo({
         kind = kind,
         params = target and target.params or '',
-    }, classname)
+    }, classname, instanceType)
     info.kind = kind
     info.operatorName = operatorName
     return info
@@ -1516,7 +1577,7 @@ end
 -- class.  Rewriting the original docs keeps the declaration honest and lets
 -- LuaLS's built-in `return-type-mismatch`, `missing-return` and
 -- `missing-return-value` diagnostics check the original constructor body.
-local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method)
+local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method, classGenericNames)
     if not method then return end
 
     local fieldAbs = braceStart + method.sourceStart
@@ -1531,6 +1592,10 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, brace
         fieldIndent = '    '
     end
     local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
+
+    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    local genericLine = #missingGenerics > 0
+        and ('---@generic ' .. table.concat(missingGenerics, ', ')) or nil
 
     local docLines = method.docLines or {}
     if #docLines > 0 then
@@ -1557,12 +1622,16 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, brace
             replacements[idx] = replacement or line
         end
         for idx, dl in ipairs(docLines) do
-            if replacements[idx] ~= dl.text then
+            local newText = replacements[idx]
+            if idx == 1 and genericLine then
+                newText = genericLine .. '\n' .. dl.indent .. newText
+            end
+            if newText ~= dl.text then
                 local abs = braceStart + dl.start
                 diffs[#diffs + 1] = {
                     start  = abs,
                     finish = braceStart + dl.finish,
-                    text   = dl.indent .. replacements[idx],
+                    text   = dl.indent .. newText,
                 }
             end
         end
@@ -1576,17 +1645,20 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, brace
             }
         end
     else
+        local genericPrefix = genericLine
+            and (genericLine .. '\n' .. fieldIndent) or ''
         diffs[#diffs + 1] = {
             start  = fieldAbs,
             finish = fieldAbs - 1,
             text   = insertPrefix
+                .. genericPrefix
                 .. '---@return ' .. returnType .. '\n'
                 .. fieldIndent,
         }
     end
 end
 
-local function pl_genericNames(lines)
+pl_genericNames = function(lines)
     local names = {}
     local seen = {}
     local function add(name)
@@ -1782,6 +1854,12 @@ function OnSetText(uri, text)
                 end
                 local methods, fields, declareFields, aliases, declaredProperties, classGenerics = parseMethods(body, aliasNames)
                 local classGenericNames = pl_resolveClassGenerics(classGenerics, methods, declareFields)
+                local instanceType = className
+                if #classGenericNames > 0 then
+                    instanceType = className .. '<'
+                        .. table.concat(classGenericNames, ', ') .. '>'
+                end
+                local genericReturnType = instanceType
                 local newMethod = nil
                 local initMethod = nil
                 for _, m in ipairs(methods) do
@@ -1797,22 +1875,21 @@ function OnSetText(uri, text)
                         inheritedNewSource = newSource ~= nil
                     end
                 end
-                local sourceGenerics = newSource and pl_genericNames(newSource.docs) or {}
-                local constructorGenericsValid = true
-                if #classGenericNames > 0 then
-                    local sourceGenericSet = {}
-                    for _, n in ipairs(sourceGenerics) do sourceGenericSet[n] = true end
-                    for _, n in ipairs(classGenericNames) do
-                        if not sourceGenericSet[n] then
-                            constructorGenericsValid = false
-                            break
-                        end
+                local constructorGenericNames = {}
+                local seenConstructorGeneric = {}
+                local function addConstructorGeneric(name)
+                    if name and name ~= '' and not seenConstructorGeneric[name] then
+                        seenConstructorGeneric[name] = true
+                        constructorGenericNames[#constructorGenericNames + 1] = name
                     end
                 end
-                local genericReturnType = className
-                if #classGenericNames > 0 and constructorGenericsValid then
-                    genericReturnType = className .. '<'
-                        .. table.concat(classGenericNames, ', ') .. '>'
+                for _, name in ipairs(classGenericNames) do
+                    addConstructorGeneric(name)
+                end
+                if newSource then
+                    for _, name in ipairs(pl_genericNames(newSource.docs)) do
+                        addConstructorGeneric(name)
+                    end
                 end
                 local methodMeta = {}
                 local propertyMeta = {}
@@ -1835,7 +1912,7 @@ function OnSetText(uri, text)
                 local aliasInfoMeta = {}
                 for _, aliasEntry in ipairs(aliases) do
                     aliasInfoMeta[aliasEntry.origin] = pl_aliasMethodInfo(
-                        aliasEntry, methodMeta[aliasEntry.target], className)
+                        aliasEntry, methodMeta[aliasEntry.target], className, instanceType)
                 end
                 __sc_classmeta[uri][className] = {
                     methods = methodMeta,
@@ -1846,9 +1923,19 @@ function OnSetText(uri, text)
                     implements = implementsList or {},
                     aliases = aliases,
                     aliasInfo = aliasInfoMeta,
+                    genericNames = classGenericNames,
+                    genericInstanceType = instanceType,
                 }
                 local classmeta = __sc_classmeta[uri][className]
                 classmeta.newSource = newSource
+                if #classGenericNames > 0 then
+                    for _, m in ipairs(methods) do
+                        if m.kind ~= 'static' and m.kind ~= 'class' and m.kind ~= 'new' then
+                            pl_rewriteMethodSourceGenerics(
+                                diffs, text, braceStart, m, classGenericNames)
+                        end
+                    end
+                end
                 local parent = parentName or 'object'
                 local out = {}
 
@@ -1981,10 +2068,10 @@ function OnSetText(uri, text)
                 end
 
                 if newMethod then
-                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod)
+                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod, classGenericNames)
                     local paramStr = stripFirstParam(newMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        newMethod, className .. '.class', true, genericReturnType)) do
+                        newMethod, className .. '.class', true, genericReturnType, classGenericNames)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(newMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -1994,11 +2081,11 @@ function OnSetText(uri, text)
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
                         className, newMethod, className .. '.class',
-                        genericReturnType, sourceGenerics)
+                        genericReturnType, constructorGenericNames)
                 elseif initMethod then
                     local paramStr = stripFirstParam(initMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        initMethod, className .. '.class', true, genericReturnType)) do
+                        initMethod, className .. '.class', true, genericReturnType, classGenericNames)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(initMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -2008,12 +2095,12 @@ function OnSetText(uri, text)
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
                         className, initMethod, className .. '.class',
-                        genericReturnType, sourceGenerics)
+                        genericReturnType, constructorGenericNames)
                 else
                     local paramStr = newSource and stripFirstParam(newSource.params) or ''
                     if inheritedNewSource and newSource then
                         local sourceDocs = pl_methodDocs(
-                            newSource, className .. '.class', true, genericReturnType)
+                            newSource, className .. '.class', true, genericReturnType, classGenericNames)
                         local sourceParams = newSource.params or ''
                         local sourceInferred = newSource.inferred or {}
                         for _, docLine in ipairs(sourceDocs) do
@@ -2025,12 +2112,14 @@ function OnSetText(uri, text)
                                 out[#out + 1] = ('---@param %s %s'):format(name, typ)
                             end
                         end
+                    elseif #classGenericNames > 0 then
+                        out[#out + 1] = '---@generic ' .. table.concat(classGenericNames, ', ')
                     end
                     out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
                         className, newSource, className .. '.class',
-                        genericReturnType, sourceGenerics)
+                        genericReturnType, constructorGenericNames)
                 end
 
                 -- object:getClass() returns the concrete class object at runtime.
@@ -2055,14 +2144,17 @@ function OnSetText(uri, text)
                 for propertyName, property in pairs(classmeta.properties) do
                     if property.declared then
                         local getter = property.getter
-                        local info = getter and pl_methodInfo(getter, className)
-                        local receiverType = info and info.receiverType or className
+                        local info = getter and pl_methodInfo(getter, className, instanceType)
+                        local receiverType = info and info.receiverType or instanceType
                         local params = getter and getter.params or 'self'
                         if params:match('^%s*$') then
                             params = '_self'
                         end
                         local hasSelf = params:match('^%s*self%s*[,)]') ~= nil
                         out[#out + 1] = className .. '.__proto.' .. propertyName .. ' = ('
+                        if #classGenericNames > 0 then
+                            out[#out + 1] = '    ---@generic ' .. table.concat(classGenericNames, ', ')
+                        end
                         if hasSelf then
                             out[#out + 1] = '    ---@param self ' .. receiverType
                         end
@@ -2091,13 +2183,17 @@ function OnSetText(uri, text)
                 end
 
                 for _, m in ipairs(methods) do
-                    local info = pl_methodInfo(m, className)
+                    local info = pl_methodInfo(m, className, instanceType)
                     if m.kind == 'new' then
                     elseif m.isProperty then
                     else
                         local receiverType = info.receiverType
+                        local methodClassGenerics = nil
+                        if m.kind == 'instance' or m.kind == 'meta' or m.kind == 'init' then
+                            methodClassGenerics = classGenericNames
+                        end
                         for _, docLine in ipairs(pl_methodDocs(
-                            m, info.receiverType)) do
+                            m, info.receiverType, nil, nil, methodClassGenerics)) do
                             out[#out + 1] = docLine
                         end
                         for _, docLine in ipairs(pl_inferredParamDocs(m, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -2135,9 +2231,9 @@ function OnSetText(uri, text)
                 end
                 for _, a in ipairs(aliases) do
                     local targetMethod = methodByName[a.target]
-                    local originInfo = pl_aliasMethodInfo(a, targetMethod, className)
+                    local originInfo = pl_aliasMethodInfo(a, targetMethod, className, instanceType)
                     local targetInfo = targetMethod
-                        and pl_methodInfo(targetMethod, className)
+                        and pl_methodInfo(targetMethod, className, instanceType)
                     local originOwner = originInfo.target
                     local targetOwner = targetInfo and targetInfo.target or originOwner
                     local fieldFinish = tonumber(a.fieldFinish)
@@ -2222,7 +2318,7 @@ function OnSetText(uri, text)
                         end
                         local isClassMethod = m.kind == 'class' or m.kind == 'new'
                         local clsType = className .. '.class'
-                        local selfType = isClassMethod and clsType or className
+                        local selfType = isClassMethod and clsType or instanceType
                         local baseType = parentName or 'object'
                         local returnType
                         if isClassMethod then
@@ -2406,17 +2502,35 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                 end
             end
             if method then
-                local methodInfo = pl_methodInfo(method, classname)
+                local hasClassGenerics = classmeta and classmeta.genericNames and #classmeta.genericNames > 0
+                local isGenericInstance = hasClassGenerics
+                    and method.kind ~= 'static' and method.kind ~= 'class' and method.kind ~= 'new'
+                local instanceType = classname
+                if hasClassGenerics then
+                    instanceType = classname .. '<' .. table.concat(classmeta.genericNames, ', ') .. '>'
+                end
+                local docGroup
+                local function addDoc(comment)
+                    local doc = luadoc.buildAndBindDoc(ast, value, comment, docGroup)
+                    if doc and docGroup then
+                        docGroup[#docGroup + 1] = doc
+                    end
+                end
+                if hasClassGenerics and method.kind ~= 'static' and method.kind ~= 'class' then
+                    docGroup = {}
+                    addDoc(pl_buildComment('generic', table.concat(classmeta.genericNames, ', '), value.start - 1))
+                end
+                local methodInfo = pl_methodInfo(method, classname, instanceType)
                 local receiverType = methodInfo.receiverType
                 if receiverType then
                     local receiverName = getFirstParamName(method.params)
                     for j = 1, #value.args do
                         local p = value.args[j]
                         if guide.getKeyName(p) == receiverName then
-                            luadoc.buildAndBindDoc(
-                                ast, value,
-                                pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
-                            pl_bindClassToParam(ast, p, receiverType)
+                            addDoc(pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
+                            if not isGenericInstance then
+                                pl_bindClassToParam(ast, p, receiverType)
+                            end
                             break
                         end
                     end
@@ -2447,9 +2561,7 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                         local key = guide.getKeyName(p)
                         local typ = key and inferred[key]
                         if typ then
-                            luadoc.buildAndBindDoc(
-                                ast, value,
-                                pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
+                            addDoc(pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
                         end
                     end
                 end

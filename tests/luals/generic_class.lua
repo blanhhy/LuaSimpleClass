@@ -112,8 +112,7 @@ wantStr(methodOnly:identity("hi"))
 local methodOnlyWithArg
 wantInt(methodOnlyWithArg.value) -- expect: 113:param-type-mismatch
 
--- Constructor generics that do not include every class generic fall back to a
--- non-generic return type.
+-- Constructor generics that omit class generics are extended with them.
 class "GenericFallback_gen" {
     ---@generic T
     ---@field value T
@@ -130,4 +129,80 @@ wantStr(fallback.value)
 ---@type GenericFallback_gen<integer>
 local fallbackTyped
 wantInt(fallbackTyped.value)
-wantStr(fallbackTyped.value) -- expect: 133:param-type-mismatch
+wantStr(fallbackTyped.value) -- expect: 132:param-type-mismatch
+
+-- Instance methods inherit class generics, tying their generic self to the
+-- receiver's type arguments.
+class "GenericInstance_gen" {
+    ---@generic T
+    ---@field value T
+
+    get = function(self)
+        return self.value
+    end;
+
+    ---@generic U
+    ---@param other U
+    ---@return U
+    swap = function(self, other)
+        return other
+    end;
+}
+
+---@type GenericInstance_gen<string>
+local instanceBox
+local instanceValue = instanceBox:get()
+wantStr(instanceValue)
+wantInt(instanceValue) -- expect: 156:param-type-mismatch
+local swappedValue = instanceBox:swap(123)
+wantInt(swappedValue)
+wantStr(swappedValue) -- expect: 159:param-type-mismatch
+
+-- Constructors without class generic declarations receive them automatically.
+class "GenericAutoCtor_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param value T
+    new = function(cls, value)
+        return cls.__proto
+    end;
+}
+
+local autoCtorInt = GenericAutoCtor_gen:new(42)
+wantInt(autoCtorInt.value)
+wantStr(autoCtorInt.value) -- expect: 174:param-type-mismatch
+local autoCtorStr = GenericAutoCtor_gen:new("hi")
+wantStr(autoCtorStr.value)
+wantInt(autoCtorStr.value) -- expect: 177:param-type-mismatch
+
+-- Partial constructor generic declarations are extended with missing class
+-- generics.
+class "GenericPartial_gen" {
+    ---@generic K, V
+    ---@field key K
+    ---@field value V
+
+    ---@generic K
+    ---@param key K
+    ---@param value V
+    new = function(cls, key, value)
+        return cls.__proto
+    end;
+}
+
+local partial = GenericPartial_gen:new("key", 1)
+wantStr(partial.key)
+wantInt(partial.value)
+wantInt(partial.key) -- expect: 197:param-type-mismatch
+wantStr(partial.value) -- expect: 198:param-type-mismatch
+
+-- __init without generic declarations also receives class generics.
+class "GenericInit_gen" {
+    ---@generic T
+    ---@field value T
+
+    __init = function(self, value)
+        self.value = value
+    end;
+}
