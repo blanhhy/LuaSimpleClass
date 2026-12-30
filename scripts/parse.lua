@@ -92,7 +92,7 @@ if args.diff then
 else
     table.sort(diffs, function(a, b) return a.start > b.start end)
     for _, d in ipairs(diffs) do
-        text = text:sub(1, d.finish) .. d.text .. text:sub(d.start, #text)
+        text = text:sub(1, d.start - 1) .. d.text .. text:sub(d.finish + 1, #text)
     end
     if args.output then
         local f = io.open(args.output, "w")
