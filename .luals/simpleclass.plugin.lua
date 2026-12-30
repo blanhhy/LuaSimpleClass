@@ -974,10 +974,51 @@ local function pl_missingGenericNames(docs, classGenericNames)
     return missing
 end
 
--- Add missing class-level generics to the docs of a source method (not `new`,
--- whose docs are handled together with the forced @return rewrite).
+local function pl_docLineTypeText(line)
+    local tag, rest = line:match('^%-%-%-@([%w_]+)%s*(.*)$')
+    if not tag or tag == 'generic' then
+        return nil
+    end
+    if tag == 'param' then
+        rest = rest:gsub('^%S+%s*', '')
+    end
+    if rest == '' then
+        return nil
+    end
+    return rest
+end
+
+local function pl_missingReferencedGenerics(docs, classGenericNames)
+    local missing = pl_missingGenericNames(docs, classGenericNames)
+    if #missing == 0 then return missing end
+    local used = {}
+    for _, line in ipairs(docs or {}) do
+        local typeText = pl_docLineTypeText(line)
+        if typeText then
+            for _, name in ipairs(missing) do
+                if not used[name] then
+                    local escaped = name:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1')
+                    if typeText:find('%f[%w_]' .. escaped .. '%f[^%w_]') then
+                        used[name] = true
+                    end
+                end
+            end
+        end
+    end
+    local result = {}
+    for _, name in ipairs(missing) do
+        if used[name] then
+            result[#result + 1] = name
+        end
+    end
+    return result
+end
+
+-- Add class-level generics to source method docs only when those docs actually
+-- reference the generic without declaring it. Otherwise a virtual AST doc
+-- binds inferred params/self without changing the user's source text.
 local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericNames)
-    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    local missingGenerics = pl_missingReferencedGenerics(method.docs, classGenericNames)
     if #missingGenerics == 0 then return end
     local genericLine = '---@generic ' .. table.concat(missingGenerics, ', ')
 

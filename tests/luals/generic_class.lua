@@ -206,3 +206,20 @@ class "GenericInit_gen" {
         self.value = value
     end;
 }
+
+-- Source docs that reference a class generic still get a source-level
+-- declaration; docs that do not rely on virtual AST docs only.
+class "GenericSourceDocs_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param value T
+    take = function(self, value)
+        return value
+    end;
+}
+
+---@type GenericSourceDocs_gen<integer>
+local sourceDocs
+local taken = sourceDocs:take(1)
+wantInt(taken)
