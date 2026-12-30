@@ -1,0 +1,78 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: Runtime (Lua ${{ matrix.lua }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lua: ["5.1", "5.2", "5.3", "5.4", "luajit"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Lua
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: ${{ matrix.lua }}
+
+      - name: Run runtime tests
+        run: lua run test runtime
+
+  luals:
+    name: LuaLS regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LUALS_VERSION: "3.19.4"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Lua test runner
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "5.4"
+
+      - name: Cache LuaLS archive
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/lua-language-server-${{ env.LUALS_VERSION }}-linux-x64.tar.gz
+          key: luals-${{ runner.os }}-x64-${{ env.LUALS_VERSION }}
+
+      - name: Install LuaLS
+        shell: bash
+        run: |
+          archive="lua-language-server-${LUALS_VERSION}-linux-x64.tar.gz"
+          archive_path="${RUNNER_TEMP}/${archive}"
+          if [ ! -f "${archive_path}" ]; then
+            curl --fail --location --retry 3 \
+              "https://github.com/LuaLS/lua-language-server/releases/download/${LUALS_VERSION}/${archive}" \
+              --output "${archive_path}"
+          fi
+          mkdir -p "${RUNNER_TEMP}/lua-language-server"
+          tar -xzf "${archive_path}" -C "${RUNNER_TEMP}/lua-language-server"
+          chmod +x "${RUNNER_TEMP}/lua-language-server/bin/lua-language-server"
+
+      - name: Run LuaLS tests
+        run: lua run test luals
+        env:
+          LUA_LS: ${{ runner.temp }}/lua-language-server/bin/lua-language-server
