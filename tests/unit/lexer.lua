@@ -30,15 +30,21 @@ local lines = Body.tokenize('[[a\nb]] x')
 assert(lines[1].kind == 'string' and lines[1].line == 1)
 assert(lines[2].value == 'x' and lines[2].line == 2)
 
-local events = {}
-Lexer.walk('--x\n"a" [[b]] c', 1, 99, {
-    onCode = function(_, i, c)
-        if c == '"' or c == '[' then error('string treated as code') end
-        if i == 1 then error('comment treated as code') end
-        if c == 'c' then return false end
-    end,
-    onShortString = function(_, s, f) events[#events + 1] = ('short:%d-%d'):format(s, f) end,
-    onLongString = function(_, s, f) events[#events + 1] = ('long:%d-%d'):format(s, f) end,
-    onComment = function(_, s, f) events[#events + 1] = ('comment:%d-%d'):format(s, f) end,
-})
-assert(table.concat(events, ',') == 'comment:1-3,short:5-7,long:9-13')
+local src = '--x\n"a" [[b]] c'
+local nextPos, kind, finish = Lexer.step(src, 1)
+assert(nextPos == 4 and kind == 'comment' and finish == 3)
+nextPos, kind, finish = Lexer.step(src, 5)
+assert(nextPos == 8 and kind == 'short' and finish == 7)
+nextPos, kind, finish = Lexer.step(src, 9)
+assert(nextPos == 14 and kind == 'long' and finish == 13)
+nextPos, kind, finish = Lexer.step('`a`x', 1, true)
+assert(nextPos == 4 and kind == 'backtick' and finish == 3)
+nextPos, kind, finish = Lexer.step('`a`x', 1, false)
+assert(nextPos == 2 and kind == 'code' and finish == 1)
+
+assert(Lexer.nextCode(src, 1, #src) == 4)
+assert(src:sub(4, 4) == '\n')
+assert(Lexer.nextCode(src, 5, #src) == 8)
+assert(Lexer.nextCode(src, 9, #src) == 14)
+assert(Lexer.nextCode(src, 15, #src) == 15)
+assert(Lexer.nextCode(src, 16, #src) == nil)

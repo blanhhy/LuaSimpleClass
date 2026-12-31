@@ -309,57 +309,78 @@ function Lexer.skipBacktick(text, i)
     return n + 1
 end
 
----@class SimpleClassPlugin.LexVisitor
----@field onCode? fun(text: string, i: integer, c: string): boolean?
----@field onShortString? fun(text: string, start: integer, finish: integer): boolean?
----@field onLongString? fun(text: string, start: integer, finish: integer): boolean?
----@field onComment? fun(text: string, start: integer, finish: integer): boolean?
----@field onBacktick? fun(text: string, start: integer, finish: integer): boolean?
+---@alias SimpleClassPlugin.LexKind 'code'|'short'|'long'|'comment'|'backtick'
 
----按 Lua 词法边界遍历文本，跳过短字符串、长括号、注释（以及可选的 doc 反引号）。
----回调返回 false 时停止遍历。start/finish 为 1-based 闭区间字节位置。
+---读取从 i 开始的下一段词法片段；code 每次前进一个字符，其余整段跳过。
+---@param text string
+---@param i integer
+---@param skipBacktick? boolean 是否把反引号内容也视为独立片段
+---@return integer nextPos
+---@return SimpleClassPlugin.LexKind kind
+---@return integer finish
+function Lexer.step(text, i, skipBacktick)
+    local n = #text
+    local c = text:sub(i, i)
+    if c == '"' or c == "'" then
+        local e = Lexer.skipShortString(text, i)
+        return e, 'short', math.min(e - 1, n)
+    elseif c == '[' then
+        local e = Lexer.skipLongBracket(text, i)
+        if e then
+            return e, 'long', math.min(e - 1, n)
+        end
+    elseif c == '-' and text:sub(i + 1, i + 1) == '-' then
+        local e = Lexer.skipComment(text, i)
+        return e, 'comment', math.min(e - 1, n)
+    elseif skipBacktick and c == '`' then
+        local e = Lexer.skipBacktick(text, i)
+        return e, 'backtick', math.min(e - 1, n)
+    end
+    return i + 1, 'code', i
+end
+
+local stringByte = string.byte
+
+---查找 [from, limit] 范围内的下一个代码字符，跳过字符串、长括号与注释。
+---调用方须保证 1 <= from 且 limit <= #text。
 ---@param text string
 ---@param from integer
----@param to integer
----@param visitor SimpleClassPlugin.LexVisitor
----@return nil
-function Lexer.walk(text, from, to, visitor)
-    local n = #text
-    local limit = math.min(to, n)
-    local i = math.max(from, 1)
-    local onCode = visitor.onCode
-    local onShortString = visitor.onShortString
-    local onLongString = visitor.onLongString
-    local onComment = visitor.onComment
-    local onBacktick = visitor.onBacktick
+---@param limit integer
+---@return integer? pos
+function Lexer.nextCode(text, from, limit)
+    local i = from
     while i <= limit do
-        local c = text:sub(i, i)
-        if c == '"' or c == "'" then
-            local e = Lexer.skipShortString(text, i)
-            if onShortString and onShortString(text, i, math.min(e - 1, n)) == false then return end
-            i = e
-        elseif c == '[' then
+        local b = stringByte(text, i)
+        if b == 34 or b == 39 then
+            i = Lexer.skipShortString(text, i)
+        elseif b == 91 then
             local e = Lexer.skipLongBracket(text, i)
             if e then
-                if onLongString and onLongString(text, i, math.min(e - 1, n)) == false then return end
                 i = e
             else
-                if onCode and onCode(text, i, c) == false then return end
-                i = i + 1
+                return i
             end
-        elseif c == '-' and text:sub(i + 1, i + 1) == '-' then
-            local e = Lexer.skipComment(text, i)
-            if onComment and onComment(text, i, math.min(e - 1, n)) == false then return end
-            i = e
-        elseif onBacktick and c == '`' then
-            local e = Lexer.skipBacktick(text, i)
-            if onBacktick(text, i, math.min(e - 1, n)) == false then return end
-            i = e
+        elseif b == 45 and stringByte(text, i + 1) == 45 then
+            i = Lexer.skipComment(text, i)
         else
-            if onCode and onCode(text, i, c) == false then return end
-            i = i + 1
+            return i
         end
     end
+    return nil
+end
+
+-- 候选中止字符集：用 string.find 在 C 层跳过普通代码字符，避免逐字符调用 nextCode。
+local CODE_SPECIALS = '["\'%[%-]'
+local BRACE_SPECIALS = '[{}"\'%[%-]'
+local FIELD_SPECIALS = '[(){}%[%]"\'\n,;%-]'
+local PAREN_SPECIALS = '[()"\'%[%-]'
+local ARG_SPECIALS = '[(){}%[%],"\'%-]'
+
+---@param text string
+---@return integer
+function Lexer.countNewlines(text)
+    local _, count = text:gsub('\n', '')
+    return count
 end
 
 ---@param text string
@@ -367,21 +388,33 @@ end
 ---@return integer?
 function Lexer.findBraceEnd(text, startPos)
     local depth = 0
-    local found
-    Lexer.walk(text, startPos, #text, {
-        onCode = function(_, i, c)
-            if c == '{' then
-                depth = depth + 1
-            elseif c == '}' then
-                depth = depth - 1
-                if depth == 0 then
-                    found = i
-                    return false
-                end
+    local i = startPos
+    local n = #text
+    while i <= n do
+        local pos = text:find(BRACE_SPECIALS, i)
+        if not pos then return nil end
+        local c = text:sub(pos, pos)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(text, pos)
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(text, pos)
+            i = e or (pos + 1)
+        elseif c == '-' then
+            if text:sub(pos + 1, pos + 1) == '-' then
+                i = Lexer.skipComment(text, pos)
+            else
+                i = pos + 1
             end
-        end,
-    })
-    return found
+        elseif c == '{' then
+            depth = depth + 1
+            i = pos + 1
+        else
+            depth = depth - 1
+            if depth == 0 then return pos end
+            i = pos + 1
+        end
+    end
+    return nil
 end
 
 ---@param body string
@@ -400,20 +433,40 @@ end
 function Lexer.findFieldEnd(body, start)
     local n = #body
     local depth = 0
-    local found
-    Lexer.walk(body, start, n, {
-        onCode = function(_, i, c)
-            if c == '{' or c == '(' or c == '[' then
+    local i = start
+    while i <= n do
+        local pos = body:find(FIELD_SPECIALS, i)
+        if not pos then return n + 1 end
+        local c = body:sub(pos, pos)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(body, pos)
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(body, pos)
+            if e then
+                i = e
+            else
                 depth = depth + 1
-            elseif c == '}' or c == ')' or c == ']' then
-                if depth > 0 then depth = depth - 1 end
-            elseif (c == '\n' or c == ';' or c == ',') and depth == 0 then
-                found = i
-                return false
+                i = pos + 1
             end
-        end,
-    })
-    return found or n + 1
+        elseif c == '-' then
+            if body:sub(pos + 1, pos + 1) == '-' then
+                i = Lexer.skipComment(body, pos)
+            else
+                i = pos + 1
+            end
+        elseif c == '{' or c == '(' then
+            depth = depth + 1
+            i = pos + 1
+        elseif c == '}' or c == ')' or c == ']' then
+            if depth > 0 then depth = depth - 1 end
+            i = pos + 1
+        elseif depth == 0 then
+            return pos
+        else
+            i = pos + 1
+        end
+    end
+    return n + 1
 end
 
 ---@param text string
@@ -421,21 +474,33 @@ end
 ---@return integer?
 function Lexer.findMatchingParen(text, open)
     local depth = 1
-    local found
-    Lexer.walk(text, open + 1, #text, {
-        onCode = function(_, i, c)
-            if c == '(' then
-                depth = depth + 1
-            elseif c == ')' then
-                depth = depth - 1
-                if depth == 0 then
-                    found = i
-                    return false
-                end
+    local i = open + 1
+    local n = #text
+    while i <= n do
+        local pos = text:find(PAREN_SPECIALS, i)
+        if not pos then return nil end
+        local c = text:sub(pos, pos)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(text, pos)
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(text, pos)
+            i = e or (pos + 1)
+        elseif c == '-' then
+            if text:sub(pos + 1, pos + 1) == '-' then
+                i = Lexer.skipComment(text, pos)
+            else
+                i = pos + 1
             end
-        end,
-    })
-    return found
+        elseif c == '(' then
+            depth = depth + 1
+            i = pos + 1
+        else
+            depth = depth - 1
+            if depth == 0 then return pos end
+            i = pos + 1
+        end
+    end
+    return nil
 end
 
 ---@param body string
@@ -459,60 +524,75 @@ end
 ---@return integer?
 function Lexer.findDslKeyword(text, from, keyword)
     local n = #text
-    local found
-    Lexer.walk(text, from, n, {
-        onCode = function(_, i)
-            if text:sub(i, i + #keyword - 1) == keyword then
-                local before = i > 1 and text:sub(i - 1, i - 1) or '\n'
-                local afterStart = i + #keyword
-                local restStart = afterStart
+    local klen = #keyword
+    local i = from
+    while i <= n do
+        local special = text:find(CODE_SPECIALS, i)
+        local segEnd = (special and special - 1) or n
+        local search = i
+        while search + klen - 1 <= segEnd do
+            local pos = text:find(keyword, search, true)
+            if not pos or pos + klen - 1 > segEnd then break end
+            local before = pos > 1 and text:sub(pos - 1, pos - 1) or '\n'
+            if not before:match('[%w_.]') then
+                local restStart = pos + klen
                 while restStart <= n and text:sub(restStart, restStart):match('%s') do
                     restStart = restStart + 1
                 end
-                if not before:match('[%w_.]')
-                    and restStart <= n
+                if restStart <= n
                     and (text:sub(restStart, restStart) == '"'
                         or text:sub(restStart, restStart) == "'") then
-                    found = i
-                    return false
+                    return pos
                 end
             end
-        end,
-    })
-    return found
-end
-
----@param text string
----@param from integer
----@return integer?
-function Lexer.findClassKeyword(text, from)
-    return Lexer.findDslKeyword(text, from, 'class')
-end
-
----@param text string
----@param from integer
----@return integer?
-function Lexer.findInterfaceKeyword(text, from)
-    return Lexer.findDslKeyword(text, from, 'interface')
+            search = pos + 1
+        end
+        if not special then return nil end
+        local c = text:sub(special, special)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(text, special)
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(text, special)
+            i = e or (special + 1)
+        elseif text:sub(special + 1, special + 1) == '-' then
+            i = Lexer.skipComment(text, special)
+        else
+            i = special + 1
+        end
+    end
+    return nil
 end
 
 ---@param text string
 ---@param target integer
 ---@return boolean
 function Lexer.isCodePosition(text, target)
-    local inCode = true
-    local function check(finish)
-        if finish >= target then
-            inCode = false
-            return false
+    local i = 1
+    while i < target do
+        local pos = text:find(CODE_SPECIALS, i)
+        if not pos or pos >= target then return true end
+        local c = text:sub(pos, pos)
+        if c == '"' or c == "'" then
+            local e = Lexer.skipShortString(text, pos)
+            if e - 1 >= target then return false end
+            i = e
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(text, pos)
+            if e then
+                if e - 1 >= target then return false end
+                i = e
+            else
+                i = pos + 1
+            end
+        elseif text:sub(pos + 1, pos + 1) == '-' then
+            local e = Lexer.skipComment(text, pos)
+            if e - 1 >= target then return false end
+            i = e
+        else
+            i = pos + 1
         end
     end
-    Lexer.walk(text, 1, target - 1, {
-        onShortString = function(_, _, finish) return check(finish) end,
-        onLongString = function(_, _, finish) return check(finish) end,
-        onComment = function(_, _, finish) return check(finish) end,
-    })
-    return inCode
+    return true
 end
 
 ---@param body string
@@ -548,24 +628,27 @@ end
 -- 2. DocType：LuaDoc 类型文本解析
 -- ============================================================================
 local DocType = {}
+---@param tokens SimpleClassPlugin.DocTypeToken[]
+---@param text string
+---@param kind 'string'|'code'|'name'|'symbol'|'integer'
+---@param s integer
+---@param e integer
+---@return nil
+local function pushDocTypeToken(tokens, text, kind, s, e)
+    tokens[#tokens + 1] = {
+        kind = kind,
+        start = s,
+        finish = e,
+        value = text:sub(s, e),
+    }
+end
+
 ---@param text string
 ---@return SimpleClassPlugin.DocTypeToken[]
 function DocType.tokenize(text)
     local tokens = {}
     local i = 1
     local n = #text
-    ---@param kind 'string'|'code'|'name'|'symbol'|'integer'
-    ---@param s integer
-    ---@param e integer
-    ---@return nil
-    local function push(kind, s, e)
-        tokens[#tokens + 1] = {
-            kind = kind,
-            start = s,
-            finish = e,
-            value = text:sub(s, e),
-        }
-    end
     while i <= n do
         local c = text:sub(i, i)
         if c:match('%s') then
@@ -573,33 +656,33 @@ function DocType.tokenize(text)
         elseif c == '"' or c == "'" then
             local s = i
             local e = Lexer.skipShortString(text, i)
-            push('string', s, math.min(e - 1, n))
+            pushDocTypeToken(tokens, text, 'string', s, math.min(e - 1, n))
             i = e
         elseif c == '`' then
             local s = i
             local e = Lexer.skipBacktick(text, i)
-            push('code', s, math.min(e - 1, n))
+            pushDocTypeToken(tokens, text, 'code', s, math.min(e - 1, n))
             i = e
         elseif c == '[' then
             local e = Lexer.skipLongBracket(text, i)
             if e then
-                push('string', i, math.min(e - 1, n))
+                pushDocTypeToken(tokens, text, 'string', i, math.min(e - 1, n))
                 i = e
             elseif text:sub(i, i + 1) == '[]' then
-                push('symbol', i, i + 1)
+                pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
                 i = i + 2
             else
-                push('symbol', i, i)
+                pushDocTypeToken(tokens, text, 'symbol', i, i)
                 i = i + 1
             end
         elseif text:sub(i, i + 3) == '...' then
-            push('symbol', i, i + 2)
+            pushDocTypeToken(tokens, text, 'symbol', i, i + 2)
             i = i + 3
         elseif text:sub(i, i + 1) == '..' then
-            push('symbol', i, i + 1)
+            pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
             i = i + 2
         elseif text:sub(i, i + 1) == '[]' then
-            push('symbol', i, i + 1)
+            pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
             i = i + 2
         elseif c:match('[%a_]') then
             local s = i
@@ -612,16 +695,16 @@ function DocType.tokenize(text)
                     break
                 end
             end
-            push('name', s, i - 1)
+            pushDocTypeToken(tokens, text, 'name', s, i - 1)
         elseif c:match('%d') or (c == '-' and text:sub(i + 1, i + 1):match('%d')) then
             local s = i
             if c == '-' then i = i + 1 end
             while i <= n and text:sub(i, i):match('%d') do
                 i = i + 1
             end
-            push('integer', s, i - 1)
+            pushDocTypeToken(tokens, text, 'integer', s, i - 1)
         else
-            push('symbol', i, i)
+            pushDocTypeToken(tokens, text, 'symbol', i, i)
             i = i + 1
         end
     end
@@ -911,20 +994,32 @@ end
 ---@return string
 function DocType.stripQuotedText(text)
     local out = {}
-    Lexer.walk(text, 1, #text, {
-        onCode = function(_, _, c)
+    local n = #text
+    local i = 1
+    while i <= n do
+        local c = text:sub(i, i)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(text, i)
+            out[#out + 1] = ' '
+        elseif c == '`' then
+            i = Lexer.skipBacktick(text, i)
+            out[#out + 1] = ' '
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(text, i)
+            if e then
+                i = e
+                out[#out + 1] = ' '
+            else
+                out[#out + 1] = c
+                i = i + 1
+            end
+        elseif c == '-' and text:sub(i + 1, i + 1) == '-' then
+            i = Lexer.skipComment(text, i)
+        else
             out[#out + 1] = c
-        end,
-        onShortString = function()
-            out[#out + 1] = ' '
-        end,
-        onLongString = function()
-            out[#out + 1] = ' '
-        end,
-        onBacktick = function()
-            out[#out + 1] = ' '
-        end,
-    })
+            i = i + 1
+        end
+    end
     return table.concat(out)
 end
 
@@ -1396,12 +1491,6 @@ function Body.tokenize(body)
     local i = 1
     local n = #body
     local line = 1
-    ---@param text string
-    ---@return integer
-    local function countNewlines(text)
-        local _, count = text:gsub('\n', '')
-        return count
-    end
     while i <= n do
         local c = body:sub(i, i)
         if c == '\n' then
@@ -1411,13 +1500,13 @@ function Body.tokenize(body)
             i = i + 1
         elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
             local e = Lexer.skipComment(body, i)
-            line = line + countNewlines(body:sub(i, e - 1))
+            line = line + Lexer.countNewlines(body:sub(i, e - 1))
             i = e
         elseif c == '"' or c == "'" then
             local startLine = line
             local startPos = i
             local e = Lexer.skipShortString(body, i)
-            line = line + countNewlines(body:sub(i, e - 1))
+            line = line + Lexer.countNewlines(body:sub(i, e - 1))
             tokens[#tokens + 1] = {
                 kind = 'string', value = 'string', line = startLine,
                 start = startPos, finish = math.min(e - 1, n),
@@ -1428,7 +1517,7 @@ function Body.tokenize(body)
             if e then
                 local startLine = line
                 local startPos = i
-                line = line + countNewlines(body:sub(i, e - 1))
+                line = line + Lexer.countNewlines(body:sub(i, e - 1))
                 tokens[#tokens + 1] = {
                     kind = 'string', value = 'string', line = startLine,
                     start = startPos, finish = math.min(e - 1, n),
@@ -1662,29 +1751,32 @@ function Body.blockAlwaysReturns(tokens, startIdx, endIdx)
 end
 
 ---@param tokens SimpleClassPlugin.Token[]
+---@param unsafe table<string, boolean>
+---@param eqIdx integer
+---@return nil
+local function markAssignmentBefore(tokens, unsafe, eqIdx)
+    local j = eqIdx - 1
+    while j >= 1 do
+        local t = tokens[j]
+        if t.kind ~= 'word' then break end
+        local prev = tokens[j - 1]
+        if not (prev and prev.kind == 'symbol'
+            and (prev.value == '.' or prev.value == ':')) then
+            unsafe[t.value] = true
+        end
+        if prev and prev.kind == 'symbol' and prev.value == ',' then
+            j = j - 2
+        else
+            break
+        end
+    end
+end
+
+---@param tokens SimpleClassPlugin.Token[]
 ---@return table<string, boolean>
 function Body.unsafeNames(tokens)
     local unsafe = {}
     local n = #tokens
-    ---@param eqIdx integer
-    ---@return nil
-    local function markAssignmentBefore(eqIdx)
-        local j = eqIdx - 1
-        while j >= 1 do
-            local t = tokens[j]
-            if t.kind ~= 'word' then break end
-            local prev = tokens[j - 1]
-            if not (prev and prev.kind == 'symbol'
-                and (prev.value == '.' or prev.value == ':')) then
-                unsafe[t.value] = true
-            end
-            if prev and prev.kind == 'symbol' and prev.value == ',' then
-                j = j - 2
-            else
-                break
-            end
-        end
-    end
     for i = 1, n do
         local tok = tokens[i]
         if tok.kind == 'word' then
@@ -1728,7 +1820,7 @@ function Body.unsafeNames(tokens)
             local isComparison = (prev and prev.kind == 'symbol' and prev.value == '=')
                 or (nextTok and nextTok.kind == 'symbol' and nextTok.value == '=')
             if not isComparison then
-                markAssignmentBefore(i)
+                markAssignmentBefore(tokens, unsafe, i)
             end
         end
     end
@@ -1742,13 +1834,7 @@ function Body.returns(body)
     local tokens = Body.tokenize(body)
     local stack = {}
     local returns = {}
-    ---@return boolean
-    local function inNestedFunction()
-        for _, block in ipairs(stack) do
-            if block.kind == 'function' then return true end
-        end
-        return false
-    end
+    local functionDepth = 0
     local i = 1
     while i <= #tokens do
         local tok = tokens[i]
@@ -1756,6 +1842,7 @@ function Body.returns(body)
             local v = tok.value
             if v == 'function' then
                 stack[#stack + 1] = { kind = 'function' }
+                functionDepth = functionDepth + 1
             elseif v == 'if' then
                 stack[#stack + 1] = { kind = 'if' }
             elseif v == 'for' or v == 'while' then
@@ -1774,8 +1861,14 @@ function Body.returns(body)
                     stack[#stack] = nil
                 end
             elseif v == 'end' then
-                if #stack > 0 then stack[#stack] = nil end
-            elseif v == 'return' and not inNestedFunction() then
+                local top = stack[#stack]
+                if top then
+                    stack[#stack] = nil
+                    if top.kind == 'function' then
+                        functionDepth = functionDepth - 1
+                    end
+                end
+            elseif v == 'return' and functionDepth == 0 then
                 local expr = {}
                 local j = i + 1
                 local depth = 0
@@ -1841,26 +1934,52 @@ function Body.splitCallArgs(body, open, close)
     local args = {}
     local round, curly, square = 0, 0, 0
     local start = open
-    Lexer.walk(body, open, close, {
-        onCode = function(_, i, c)
-            if c == '(' then
-                round = round + 1
-            elseif c == ')' then
-                if round > 0 then round = round - 1 end
-            elseif c == '{' then
-                curly = curly + 1
-            elseif c == '}' then
-                if curly > 0 then curly = curly - 1 end
-            elseif c == '[' then
+    local limit = close
+    if limit > #body then limit = #body end
+    local i = open
+    while i <= limit do
+        local pos = body:find(ARG_SPECIALS, i)
+        if not pos or pos > limit then break end
+        local c = body:sub(pos, pos)
+        if c == '"' or c == "'" then
+            i = Lexer.skipShortString(body, pos)
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(body, pos)
+            if e then
+                i = e
+            else
                 square = square + 1
-            elseif c == ']' then
-                if square > 0 then square = square - 1 end
-            elseif c == ',' and round == 0 and curly == 0 and square == 0 then
-                args[#args + 1] = body:sub(start, i - 1)
-                start = i + 1
+                i = pos + 1
             end
-        end,
-    })
+        elseif c == '-' then
+            if body:sub(pos + 1, pos + 1) == '-' then
+                i = Lexer.skipComment(body, pos)
+            else
+                i = pos + 1
+            end
+        elseif c == '(' then
+            round = round + 1
+            i = pos + 1
+        elseif c == ')' then
+            if round > 0 then round = round - 1 end
+            i = pos + 1
+        elseif c == '{' then
+            curly = curly + 1
+            i = pos + 1
+        elseif c == '}' then
+            if curly > 0 then curly = curly - 1 end
+            i = pos + 1
+        elseif c == ']' then
+            if square > 0 then square = square - 1 end
+            i = pos + 1
+        elseif c == ',' and round == 0 and curly == 0 and square == 0 then
+            args[#args + 1] = body:sub(start, pos - 1)
+            start = pos + 1
+            i = pos + 1
+        else
+            i = pos + 1
+        end
+    end
     if close >= start then
         args[#args + 1] = body:sub(start, close)
     end
@@ -2496,8 +2615,12 @@ end
 function Syntax.collectInterfaceFields(body)
     local fields = {}
     local round, curly, square = 0, 0, 0
-    Lexer.walk(body, 1, #body, {
-        onCode = function(_, _, c)
+    local n = #body
+    local i = 1
+    while i <= n do
+        local nextPos, kind, finish = Lexer.step(body, i, false)
+        if kind == 'code' then
+            local c = body:sub(i, i)
             if c == '(' then
                 round = round + 1
             elseif c == ')' then
@@ -2511,13 +2634,13 @@ function Syntax.collectInterfaceFields(body)
             elseif c == ']' then
                 if square > 0 then square = square - 1 end
             end
-        end,
-        onShortString = function(_, start, finish)
-            if round == 0 and curly == 0 and square == 0 and finish > start + 1 then
-                fields[#fields + 1] = body:sub(start + 1, finish - 1)
+        elseif kind == 'short' then
+            if round == 0 and curly == 0 and square == 0 and finish > i + 1 then
+                fields[#fields + 1] = body:sub(i + 1, finish - 1)
             end
-        end,
-    })
+        end
+        i = nextPos
+    end
     return fields
 end
 
@@ -4205,8 +4328,8 @@ function Generator.rewrite(uri, text)
     State.implPos[uri] = {}
     State.overridePos[uri] = {}
     State.classMeta[uri] = {}
-    local hasClass = Lexer.findClassKeyword(text, 1)
-    local hasInterface = Lexer.findInterfaceKeyword(text, 1)
+    local hasClass = Lexer.findDslKeyword(text, 1, 'class')
+    local hasInterface = Lexer.findDslKeyword(text, 1, 'interface')
     if not hasClass and not hasInterface then
         return
     end
@@ -4216,8 +4339,8 @@ function Generator.rewrite(uri, text)
     local pos = 1
     local n = #text
     while pos <= n do
-        local nextClass = Lexer.findClassKeyword(text, pos)
-        local nextInterface = Lexer.findInterfaceKeyword(text, pos)
+        local nextClass = Lexer.findDslKeyword(text, pos, 'class')
+        local nextInterface = Lexer.findDslKeyword(text, pos, 'interface')
         local nextPos, isInterface
         if nextClass and nextInterface then
             if nextClass < nextInterface then
