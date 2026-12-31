@@ -1,4 +1,6 @@
 local P = require 'luals.plugin'
+local Body = P.body
+local Lexer = P.lexer
 
 local function trimmed(list)
     local out = {}
@@ -6,20 +8,28 @@ local function trimmed(list)
     return table.concat(out, '|')
 end
 
-assert(trimmed(P.pl_splitCallArgs('f(a, g(1, 2), "x,y")', 3, 19)) == 'a|g(1, 2)|"x,y"')
+assert(trimmed(Body.splitCallArgs('f(a, g(1, 2), "x,y")', 3, 19)) == 'a|g(1, 2)|"x,y"')
 
-assert(P.pl_isCodePosition('super()', 1))
-assert(not P.pl_isCodePosition('-- super()', 4))
-assert(not P.pl_isCodePosition('x = "super()"', 6))
+assert(Lexer.isCodePosition('super()', 1))
+assert(not Lexer.isCodePosition('-- super()', 4))
+assert(not Lexer.isCodePosition('x = "super()"', 6))
 
-local calls = P.pl_collectSuperCalls('super(Child, self):init(1, 2)', 'init')
+local calls = Body.collectSuperCalls('super(Child, self):init(1, 2)', 'init')
 assert(#calls == 1 and trimmed(calls[1]) == '1|2')
-calls = P.pl_collectSuperCalls('Parent.init(self, 3, 4)', 'init')
+calls = Body.collectSuperCalls('Parent.init(self, 3, 4)', 'init')
 assert(#calls == 1 and trimmed(calls[1]) == '3|4')
-calls = P.pl_collectSuperCalls('Base:init(5)', 'init')
+calls = Body.collectSuperCalls('Base:init(5)', 'init')
 assert(#calls == 1 and trimmed(calls[1]) == '5')
-assert(#P.pl_collectSuperCalls('local s = "super(C, self):init(9)"', 'init') == 0)
+assert(#Body.collectSuperCalls('local s = "super(C, self):init(9)"', 'init') == 0)
+assert(#Body.collectSuperCalls('-- super(C, self):init(9)', 'init') == 0)
+assert(#Body.collectSuperCalls('mysuper(C, self):init(9)', 'init') == 0)
+assert(#Body.collectSuperCalls('obj.super(C, self):init(9)', 'init') == 0)
 
-calls = P.pl_collectConstructorSuperCalls('super()(7, 8)')
+calls = Body.collectConstructorSuperCalls('super()(7, 8)')
 assert(#calls == 1 and trimmed(calls[1]) == '7|8')
-assert(#P.pl_collectConstructorSuperCalls('-- super()(7)') == 0)
+assert(#Body.collectConstructorSuperCalls('-- super()(7)') == 0)
+assert(#Body.collectConstructorSuperCalls('local s = "super()(7)"') == 0)
+assert(#Body.collectConstructorSuperCalls('mysuper()(7)') == 0)
+assert(#Body.collectConstructorSuperCalls('obj.super()(7)') == 0)
+calls = Body.collectConstructorSuperCalls('super()(9)')
+assert(#calls == 1 and trimmed(calls[1]) == '9')
