@@ -4237,3 +4237,25 @@ if _pt_dir and ok_vm and ok_guide then
         apply_patch(name)
     end
 end
+
+-- 纯解析函数导出：LuaLS 忽略插件返回值，scripts/test.lua 的 unit 套件借此直接测试词法与解析逻辑。
+return {
+    skipShortString = skipShortString,
+    skipLongBracket = skipLongBracket,
+    skipComment = skipComment,
+    findBraceEnd = findBraceEnd,
+    findFieldEnd = findFieldEnd,
+    findMatchingParen = findMatchingParen,
+    parseClassBlock = parseClassBlock,
+    pl_tokenizeBody = pl_tokenizeBody,
+    pl_findBlockEnd = pl_findBlockEnd,
+    pl_bodyReturns = pl_bodyReturns,
+    pl_bodyUnsafeNames = pl_bodyUnsafeNames,
+    pl_splitCallArgs = pl_splitCallArgs,
+    pl_isCodePosition = pl_isCodePosition,
+    pl_collectSuperCalls = pl_collectSuperCalls,
+    pl_collectConstructorSuperCalls = pl_collectConstructorSuperCalls,
+    pl_tokenizeDocType = pl_tokenizeDocType,
+    pl_extractDocType = pl_extractDocType,
+    pl_declareFieldNameType = pl_declareFieldNameType,
+}

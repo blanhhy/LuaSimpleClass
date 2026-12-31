@@ -2,11 +2,14 @@
 -- Run the runtime and LuaLS regression suites.
 --
 -- Usage:
---   lua scripts/test.lua             Run both suites
+--   lua scripts/test.lua             Run all suites
 --   lua scripts/test.lua runtime     Run the runtime suite
+--   lua scripts/test.lua unit        Run the plugin unit suite
 --   lua scripts/test.lua luals       Run the LuaLS suite
 --
 -- Runtime suite: every tests/runtime/**/*.lua runs; a failed assertion fails that file.
+-- Unit suite: every tests/unit/**/*.lua runs against the plugin's parse helpers
+-- (exported by .luals/simpleclass.plugin.lua as `require 'luals.plugin'`).
 --
 -- LuaLS suite: every tests/luals/**/*.lua is copied into one temporary workspace and
 -- lua-language-server runs once for all of them, so:
@@ -85,14 +88,7 @@ local function findLua(dir)
     return list
 end
 
-local function runRuntime()
-    local dir = join(root, 'tests', 'runtime')
-    package.path = table.concat({
-        join(root, '?.lua'),
-        join(root, '?', 'init.lua'),
-        package.path,
-    }, ';')
-
+local function runFiles(dir)
     local passed, failed = 0, 0
     for _, rel in ipairs(findLua(dir)) do
         local ok, err = pcall(dofile, join(dir, rel))
@@ -107,6 +103,20 @@ local function runRuntime()
     end
     print(('----  %d passed, %d failed'):format(passed, failed))
     return failed == 0
+end
+
+local function runRuntime()
+    package.path = table.concat({
+        join(root, '?.lua'),
+        join(root, '?', 'init.lua'),
+        package.path,
+    }, ';')
+    return runFiles(join(root, 'tests', 'runtime'))
+end
+
+local function runUnit()
+    package.loaded['luals.plugin'] = dofile(join(root, '.luals', 'simpleclass.plugin.lua'))
+    return runFiles(join(root, 'tests', 'unit'))
 end
 
 local function parseExpects(text)
@@ -237,27 +247,29 @@ local function runLuals()
     return fail == 0
 end
 
-local suites = { runtime = runRuntime, luals = runLuals }
+local suites = { runtime = runRuntime, unit = runUnit, luals = runLuals }
 local titles = {
     runtime = 'Running SimpleClass runtime test...',
+    unit    = 'Running LuaLS plugin unit test...',
     luals   = 'Running LuaLS plugin test...',
 }
+local everything = { 'runtime', 'unit', 'luals' }
 
 local selected = {}
 for i = 1, #arg do
     local name = arg[i]:lower()
     if name == 'all' or name == 'both' then
-        selected = { 'runtime', 'luals' }
+        selected = everything
         break
     elseif suites[name] then
         selected[#selected + 1] = name
     else
         io.stderr:write(('unknown test suite: %s\n'):format(arg[i]))
-        io.stderr:write('usage: lua scripts/test.lua [runtime|luals|all]\n')
+        io.stderr:write('usage: lua scripts/test.lua [runtime|unit|luals|all]\n')
         os.exit(2)
     end
 end
-if #selected == 0 then selected = { 'runtime', 'luals' } end
+if #selected == 0 then selected = everything end
 
 local ok = true
 for _, name in ipairs(selected) do
