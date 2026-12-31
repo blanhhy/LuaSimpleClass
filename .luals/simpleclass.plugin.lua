@@ -1153,6 +1153,321 @@ local function pl_methodReturn(docs)
     return nil
 end
 
+local function pl_docTypePrefix(text)
+    local depth = 0
+    local n = #text
+    local i = 1
+    while i <= n do
+        local c = text:sub(i, i)
+        if c == '(' or c == '[' or c == '{' or c == '<' then
+            depth = depth + 1
+        elseif c == ')' or c == ']' or c == '}' or c == '>' then
+            if depth > 0 then depth = depth - 1 end
+        elseif (c == ' ' or c == '\t') and depth == 0 then
+            break
+        end
+        i = i + 1
+    end
+    local typ = text:sub(1, i - 1):gsub('%s+$', '')
+    if typ == '' then return nil end
+    return typ
+end
+
+local function pl_docsParamTypes(docs)
+    local types = {}
+    for _, line in ipairs(docs or {}) do
+        local name, rest = line:match('^%-%-%-@param%s+([%w_]+)%s+(.*)$')
+        if not name then
+            name, rest = line:match('^%-%-%-@param%s+([%w_]+)%?%s+(.*)$')
+        end
+        if name and rest then
+            local typ = pl_docTypePrefix(rest)
+            if typ then types[name] = typ end
+        end
+    end
+    return types
+end
+
+local function pl_tokenizeBody(body)
+    local tokens = {}
+    local i = 1
+    local n = #body
+    local line = 1
+    local function countNewlines(text)
+        local _, count = text:gsub('\n', '')
+        return count
+    end
+    while i <= n do
+        local c = body:sub(i, i)
+        if c == '\n' then
+            line = line + 1
+            i = i + 1
+        elseif c == ' ' or c == '\t' or c == '\r' or c == '\f' or c == '\v' then
+            i = i + 1
+        elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
+            local e = skipComment(body, i)
+            line = line + countNewlines(body:sub(i, e - 1))
+            i = e
+        elseif c == '"' or c == "'" then
+            local startLine = line
+            local e = skipShortString(body, i)
+            line = line + countNewlines(body:sub(i, e - 1))
+            tokens[#tokens + 1] = { kind = 'string', value = 'string', line = startLine }
+            i = e
+        elseif c == '[' and (body:sub(i + 1, i + 1) == '[' or body:sub(i + 1, i + 1) == '=') then
+            local e = skipLongBracket(body, i)
+            if e then
+                local startLine = line
+                line = line + countNewlines(body:sub(i, e - 1))
+                tokens[#tokens + 1] = { kind = 'string', value = 'string', line = startLine }
+                i = e
+            else
+                tokens[#tokens + 1] = { kind = 'symbol', value = '[', line = line }
+                i = i + 1
+            end
+        elseif c:match('[%a_]') then
+            local word = body:match('^[%a_][%w_]*', i)
+            tokens[#tokens + 1] = { kind = 'word', value = word, line = line }
+            i = i + #word
+        elseif c:match('%d') or (c == '.' and body:sub(i + 1, i + 1):match('%d')) then
+            local rest = body:sub(i)
+            local num = rest:match('^0[xX][%x%.]+[pP][%+%-]?%d+')
+                or rest:match('^0[xX][%x%.]+')
+                or rest:match('^%d+%.?%d*[eE][%+%-]?%d+')
+                or rest:match('^%d+%.?%d*')
+                or rest:match('^%.%d+[eE][%+%-]?%d+')
+                or rest:match('^%.%d+')
+            if num and num ~= '' then
+                tokens[#tokens + 1] = { kind = 'number', value = num, line = line }
+                i = i + #num
+            else
+                tokens[#tokens + 1] = { kind = 'symbol', value = c, line = line }
+                i = i + 1
+            end
+        else
+            tokens[#tokens + 1] = { kind = 'symbol', value = c, line = line }
+            i = i + 1
+        end
+    end
+    return tokens
+end
+
+local function pl_bodyReturns(body)
+    local tokens = pl_tokenizeBody(body)
+    local stack = {}
+    local returns = {}
+    local function inNestedFunction()
+        for _, block in ipairs(stack) do
+            if block.kind == 'function' then return true end
+        end
+        return false
+    end
+    local i = 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'function' then
+                stack[#stack + 1] = { kind = 'function' }
+            elseif v == 'if' then
+                stack[#stack + 1] = { kind = 'if' }
+            elseif v == 'for' or v == 'while' then
+                stack[#stack + 1] = { kind = 'loop', hasDo = false }
+            elseif v == 'do' then
+                local top = stack[#stack]
+                if top and top.kind == 'loop' and not top.hasDo then
+                    top.hasDo = true
+                else
+                    stack[#stack + 1] = { kind = 'do' }
+                end
+            elseif v == 'repeat' then
+                stack[#stack + 1] = { kind = 'repeat' }
+            elseif v == 'until' then
+                if stack[#stack] and stack[#stack].kind == 'repeat' then
+                    stack[#stack] = nil
+                end
+            elseif v == 'end' then
+                if #stack > 0 then stack[#stack] = nil end
+            elseif v == 'return' and not inNestedFunction() then
+                local expr = {}
+                local j = i + 1
+                local depth = 0
+                local endedByLine = false
+                while j <= #tokens do
+                    local t = tokens[j]
+                    if t.line ~= tok.line then
+                        endedByLine = true
+                        break
+                    end
+                    if depth == 0 then
+                        if t.kind == 'symbol' and t.value == ';' then break end
+                        if t.kind == 'word' and (t.value == 'end'
+                            or t.value == 'else' or t.value == 'elseif'
+                            or t.value == 'until') then
+                            break
+                        end
+                    end
+                    if t.kind == 'symbol' and (t.value == '(' or t.value == '['
+                        or t.value == '{') then
+                        depth = depth + 1
+                    elseif t.kind == 'symbol' and (t.value == ')' or t.value == ']'
+                        or t.value == '}') then
+                        if depth > 0 then depth = depth - 1 end
+                    end
+                    expr[#expr + 1] = t
+                    j = j + 1
+                end
+                if depth > 0 then
+                    expr = {}
+                elseif endedByLine and j <= #tokens then
+                    local nextTok = tokens[j]
+                    local continues = nextTok.kind == 'symbol' and (
+                        nextTok.value == '.' or nextTok.value == '[' or nextTok.value == '('
+                        or nextTok.value == ':' or nextTok.value == ','
+                        or nextTok.value == '+' or nextTok.value == '-' or nextTok.value == '*'
+                        or nextTok.value == '/' or nextTok.value == '%' or nextTok.value == '^')
+                    if not continues and nextTok.kind == 'word' then
+                        continues = nextTok.value == 'and' or nextTok.value == 'or'
+                    end
+                    if not continues and #expr > 0 then
+                        local prev = expr[#expr]
+                        if prev.kind == 'symbol' and (
+                            prev.value == '.' or prev.value == ':' or prev.value == ','
+                            or prev.value == '+' or prev.value == '-' or prev.value == '*'
+                            or prev.value == '/' or prev.value == '%' or prev.value == '^') then
+                            continues = true
+                        elseif prev.kind == 'symbol' and prev.value == '.'
+                            and nextTok.value == '.' then
+                            continues = true
+                        elseif prev.kind == 'word' and (
+                            prev.value == 'and' or prev.value == 'or') then
+                            continues = true
+                        end
+                    end
+                    if continues then expr = {} end
+                end
+                returns[#returns + 1] = expr
+            end
+        end
+        i = i + 1
+    end
+    return returns
+end
+
+local function pl_inferReturnTokenType(tokens, receiverName, instanceType, paramTypes, fieldTypes)
+    local function stripOuterParens(ts)
+        while #ts >= 2 and ts[1].kind == 'symbol' and ts[1].value == '('
+            and ts[#ts].kind == 'symbol' and ts[#ts].value == ')' do
+            local depth = 0
+            local closesAtEnd = true
+            for i = 1, #ts do
+                local t = ts[i]
+                if t.kind == 'symbol' then
+                    if t.value == '(' or t.value == '[' or t.value == '{' then
+                        depth = depth + 1
+                    elseif t.value == ')' or t.value == ']' or t.value == '}' then
+                        depth = depth - 1
+                        if depth == 0 and i < #ts then
+                            closesAtEnd = false
+                            break
+                        end
+                    end
+                end
+            end
+            if not closesAtEnd then break end
+            local inner = {}
+            for i = 2, #ts - 1 do inner[#inner + 1] = ts[i] end
+            ts = inner
+        end
+        return ts
+    end
+
+    local t = stripOuterParens(tokens)
+    if #t == 0 then return nil end
+    local depth = 0
+    for _, tk in ipairs(t) do
+        if tk.kind == 'symbol' then
+            if tk.value == '(' or tk.value == '[' or tk.value == '{' then
+                depth = depth + 1
+            elseif tk.value == ')' or tk.value == ']' or tk.value == '}' then
+                depth = depth - 1
+            elseif tk.value == ',' and depth == 0 then
+                return nil
+            end
+        end
+    end
+    if #t == 1 then
+        local tk = t[1]
+        if tk.kind == 'string' then return 'string' end
+        if tk.kind == 'number' then return 'number' end
+        if tk.kind == 'word' then
+            if tk.value == 'true' or tk.value == 'false' then return 'boolean' end
+            if tk.value == 'nil' then return 'nil' end
+            if tk.value == receiverName then return instanceType end
+            return paramTypes[tk.value]
+        end
+        return nil
+    end
+    if #t == 2 and t[1].kind == 'symbol' and t[1].value == '-'
+        and t[2].kind == 'number' then
+        return 'number'
+    end
+    if #t == 3 and t[1].kind == 'word' and t[1].value == receiverName
+        and t[2].kind == 'symbol' and t[2].value == '.'
+        and t[3].kind == 'word' then
+        return fieldTypes[t[3].value]
+    end
+    return nil
+end
+
+local function pl_inferMethodReturnType(method, classmeta, instanceType, allmeta)
+    if not method or not method.body or method.body == '' then return nil end
+    for _, line in ipairs(method.docs or {}) do
+        if line:match('^%-%-%-@return%s') or line:match('^%-%-%-@return$')
+            or line:match('^%-%-%-@overload%s')
+            or line:match('^%-%-%-@type%s') then
+            return nil
+        end
+    end
+    local returns = pl_bodyReturns(method.body)
+    if #returns == 0 then return nil end
+    local paramTypes = pl_docsParamTypes(method.docs)
+    local receiverName = getFirstParamName(method.params) or 'self'
+    paramTypes[receiverName] = nil
+    local fieldTypes = {}
+    local seenMeta = {}
+    local function addFields(meta)
+        if not meta or seenMeta[meta] then return end
+        seenMeta[meta] = true
+        for name, typ in pairs(meta.fieldTypes or {}) do
+            if not fieldTypes[name] then fieldTypes[name] = typ end
+        end
+        if meta.parent and allmeta then
+            addFields(allmeta[meta.parent])
+        end
+    end
+    addFields(classmeta)
+    local types = {}
+    local seenType = {}
+    for _, expr in ipairs(returns) do
+        local typ = pl_inferReturnTokenType(
+            expr, receiverName, instanceType, paramTypes, fieldTypes)
+        if not typ then return nil end
+        if typ ~= 'nil' and not seenType[typ] then
+            seenType[typ] = true
+            types[#types + 1] = typ
+        end
+    end
+    if #types == 0 then return nil end
+    if #types == 1 then return types[1] end
+    for i, typ in ipairs(types) do
+        if typ:find('[%s%(%)]') or typ:find('|') then
+            types[i] = '(' .. typ .. ')'
+        end
+    end
+    return table.concat(types, '|')
+end
+
 -- 若除首参外所有参数都已标注 `@param <名> <类型>`，返回第 2 参数类型（二元操作符操作数）
 local function pl_operatorOperand(docs, params)
     local names = pl_paramNames(params)
@@ -2200,6 +2515,10 @@ function OnSetText(uri, text)
                             out[#out + 1] = '    ---@param self ' .. receiverType
                         end
                         local propertyType = getter and classmeta.fieldTypes[propertyName]
+                        if not propertyType and getter then
+                            propertyType = pl_inferMethodReturnType(
+                                getter, classmeta, instanceType, __sc_classmeta[uri])
+                        end
                         if propertyType then
                             -- 手写 ---@field 或 getter/setter 推导出的字段类型优先。
                             out[#out + 1] = '    ---@return ' .. propertyType
@@ -2244,6 +2563,13 @@ function OnSetText(uri, text)
                         if receiverType and info.receiverName and not info.usesColon
                         and not pl_hasParamDoc(m.docs, info.receiverName) then
                             out[#out + 1] = '---@param ' .. info.receiverName .. ' ' .. receiverType
+                        end
+                        if methodClassGenerics and #methodClassGenerics > 0 then
+                            local inferredReturn = pl_inferMethodReturnType(
+                                m, classmeta, instanceType, __sc_classmeta[uri])
+                            if inferredReturn then
+                                out[#out + 1] = '---@return ' .. inferredReturn
+                            end
                         end
                         if info.usesColon then
                             local cleanParams = stripFirstParam(m.params)

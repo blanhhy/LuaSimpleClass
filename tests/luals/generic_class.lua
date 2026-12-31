@@ -237,3 +237,28 @@ class "GenericPrivate_gen" {
 ---@type GenericPrivate_gen<string>
 local genericPrivate
 wantStr(genericPrivate:get())
+
+-- Generic methods without source @return infer simple return expressions.
+class "GenericInferReturn_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param item T
+    echo = function(self, item)
+        return item
+    end;
+
+    label = function(self)
+        return [[
+        return 123
+    ]] end;
+}
+
+---@type GenericInferReturn_gen<integer>
+local inferReturn
+local echoValue = inferReturn:echo(1)
+wantInt(echoValue)
+wantStr(echoValue) -- expect: 260:param-type-mismatch
+local label = inferReturn:label()
+wantStr(label)
+wantInt(label) -- expect: 263:param-type-mismatch
