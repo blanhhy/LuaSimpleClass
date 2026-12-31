@@ -50,13 +50,14 @@ lua run test luals
 运行时使用常规的断言测试；而插件侧通过测试文件中的
 
 ```lua
--- expect: <行号>:<诊断ID>
+bad_code() -- expect: <诊断ID>
 ```
 
-注释指定期望的诊断结果，并在隔离环境中运行 `lua-language-server` 检查。
+断言该行应产生该诊断（无则零诊断）。
 
 注意：
-- 测试的入口应为 `scripts/test.lua`，`tests/` 不保证有可直接运行的入口。
+- 测试的入口为 `scripts/test.lua`
+- 为节约用时，测试只运行一次 LuaLS，因而类名须唯一
 
 ### 3.2 测试用例
 
@@ -64,7 +65,6 @@ lua run test luals
 - `tests/luals/`
 
 注意：
-- 目前，每个子目录下的 `run.lua` 不是测试用例
 - 测试用例的文件名不能以 `test` 开头（因被 git 忽略）
 - 测试用例涵盖领域不应重叠
 
