@@ -1,14 +1,19 @@
--- Run scripts in workspace.
--- 
--- Usage:
---   - **show scripts**: <lua> run
---   - **run a script**: <lua> run <script_name> [<args>]
+if arg[1] == '--help' or arg[1] == '-h' then
+    print("Usage:")
+    print("- Show scripts: lua run")
+    print("- Run a script: lua run <script_name> [<args>]")
+    os.exit(0)
+end
 
+---@alias PATH string
+---@type  PATH
 local cwd = debug.getinfo(1, 'S').source:match('^@?(.*)[/\\]') or '.'
 local sep = package.config:sub(1, 1)
 local win = sep == "\\"
 
-local function ujoin(...)
+---@param ... PATH
+---@return PATH
+local function pjoin(...)
     local n = select('#', ...)
     local u = {...}
     for i = 1, n do if not u[i] then
@@ -17,28 +22,52 @@ local function ujoin(...)
     return table.concat(u, sep, 1, n)
 end
 
-local function list_scripts(dir)
-    local scripts = {}
-    local command = (win and 'dir /b "%s"' or 'ls "%s"'):format(dir)
-    local phandle = io.popen(command, 'r')
-    if not phandle then return scripts end
-    for name in (phandle:read('*a') or ''):gmatch('[^\r\n]+') do
-        if name:match('(.+)%.lua$') then
-            table.insert(scripts, name:sub(1, -5))
+if #arg == 0 then
+    ---@param dir PATH
+    ---@return string[]
+    local function list_scripts(dir)
+        local scripts = {}
+        local command = (win and 'dir /b "%s"' or 'ls "%s"'):format(dir)
+        local phandle = io.popen(command, 'r')
+        if not phandle then return scripts end
+        for name in (phandle:read('*a') or ''):gmatch('[^\r\n]+') do
+            if name:match('(.+)%.lua$') then
+                table.insert(scripts, name:sub(1, -5))
+            end
         end
+        phandle:close()
+        table.sort(scripts)
+        return scripts
     end
-    phandle:close()
-    table.sort(scripts)
-    return scripts
+
+    local scripts = list_scripts(pjoin(cwd, "scripts"))
+    local cwdname = cwd:match((("&([^&]+)$"):gsub("&", sep))) or 'workspace' ---@type PATH | 'workspace'
+
+    print('Scripts available in '..cwdname..' via `lua run`:')
+    if #scripts > 0 then for _, script in ipairs(scripts) do
+        print('- ' .. script)
+    end else
+        print('(no scripts)')
+    end
+    os.exit(0)
 end
 
-local function shell_quote(value)
-    value = tostring(value)
-    if win then return '"' .. value:gsub('"', '""') .. '"' end
-    return "'" .. value:gsub("'", "'\\''") .. "'"
+local scriptname = arg[1] or ''
+local scriptpath = pjoin(cwd, 'scripts', scriptname..'.lua')
+local scriptFile = io.open(scriptpath, 'r')
+
+if not scriptFile then
+    io.write(io.stderr, 'lua error Missing script: "'..scriptname..'"\n')
+    io.write(io.stderr, 'lua error\n')
+    io.write(io.stderr, 'lua error To see a list of scripts, run:\n')
+    io.write(io.stderr, 'lua error   lua run\n')
+    os.exit(1)
 end
 
-local function find_lua_command()
+scriptFile:close()
+
+---@return 'lua' | 'luajit' | 'lua51' | 'lua52' | 'lua53' | 'lua54' | 'lua55' lua
+local function get_lua()
     local LUA = os.getenv('LUA')
     if LUA and LUA ~= '' then return LUA end
 
@@ -48,7 +77,7 @@ local function find_lua_command()
         local value = arg[i]
         if type(value) == 'string' then
             local name = value:gsub('^.*[/\\]', ''):lower()
-            if name:match('^lua') or name:match('^luajit') then
+            if name:match('^lua') then
                 return value
             end
         end
@@ -60,38 +89,27 @@ local function find_lua_command()
     return 'lua'
 end
 
-if #arg == 0 then
-    local scripts = list_scripts(ujoin(cwd, "scripts"))
-    if #scripts == 0 then os.exit(1) end
-    local cwd_short = cwd:match((("&([^&]+)$"):gsub("&", sep))) or 'workspace'
-    print("Scripts available in "..cwd_short.." via `lua run`:")
-    for _, v in ipairs(scripts) do print("-  "..v) end
-    os.exit(0)
+---@param str string
+---@return string
+local function quote(str)
+    str = tostring(str)
+    return win and ([["]] .. str:gsub([["]], [[""]])   .. [["]])
+                or ([[']] .. str:gsub([[']], [['\'']]) .. [[']])
 end
 
-local scriptname = arg[1] or ''
-local scriptpath = ujoin(cwd, "scripts", scriptname..".lua")
-local scriptFile = io.open(scriptpath, 'r')
+arg[0] = get_lua()
+arg[1] = scriptpath
 
-if not scriptFile then
-    io.write(io.stderr, "lua error Missing script: \""..scriptname.."\"\n")
-    io.write(io.stderr, "lua error\n")
-    io.write(io.stderr, "lua error To see a list of scripts, run:\n")
-    io.write(io.stderr, "lua error   lua run\n")
-    os.exit(1)
-end
-scriptFile:close()
+local command = win and 'call' or ''
+for i = 0, #arg do command = command .. ' ' .. quote(arg[i]) end
 
-local command = (win and 'call ' or '')
-    .. shell_quote(find_lua_command()) .. ' ' .. shell_quote(scriptpath)
-for i = 2, #arg do command = command .. ' ' .. shell_quote(arg[i]) end
-local a, b, c = os.execute(command)
+local a, _, c = os.execute(command)
 local code
-if type(a) == 'number' then
+
+if type(a) == 'number' then -- Lua 5.1
     code = a
-elseif a then
-    code = c or 0
-else
-    code = c or b or 1
+else -- Lua 5.2+
+    code = c or (a and 0 or 1)
 end
+
 os.exit(code)
