@@ -426,3 +426,18 @@ wantStr(returnFlow:both(true)) -- expect: 425:param-type-mismatch
 wantInt(returnFlow:both(true)) -- expect: 426:param-type-mismatch
 wantInt(returnFlow:maybe(true)) -- expect: 427:param-type-mismatch
 wantInt(returnFlow:explicitNil(true)) -- expect: 428:param-type-mismatch
+
+-- Quoted names in annotations are literals, not generic references.
+class "QuotedGenericScope_gen" {
+    ---@field tag "V"
+
+    ---@generic K, V
+    ---@param key K
+    ---@param tag "V"
+    __init = function(self, key, tag)
+        self.tag = tag
+    end;
+}
+
+local quotedScope = QuotedGenericScope_gen:new(1, "V")
+wantStr(quotedScope.tag)

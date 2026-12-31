@@ -1013,10 +1013,51 @@ local function pl_missingGenericSpecs(docs, classGenericSpecs)
     return missing
 end
 
+local function pl_stripQuotedTypeText(text)
+    local out = {}
+    local i = 1
+    local n = #text
+    while i <= n do
+        local c = text:sub(i, i)
+        if c == '"' or c == "'" then
+            local quote = c
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch == '\\' then
+                    i = i + 2
+                elseif ch == quote then
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            out[#out + 1] = ' '
+        elseif c == '`' then
+            i = i + 1
+            while i <= n and text:sub(i, i) ~= '`' do
+                i = i + 1
+            end
+            if i <= n then i = i + 1 end
+            out[#out + 1] = ' '
+        elseif c == '[' and (text:sub(i + 1, i + 1) == '[' or text:sub(i + 1, i + 1) == '=') then
+            local e = skipLongBracket(text, i)
+            i = e or (i + 1)
+            out[#out + 1] = ' '
+        else
+            out[#out + 1] = c
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
 local function pl_textReferencesName(text, name)
     if not text or not name or name == '' then return false end
+    local stripped = pl_stripQuotedTypeText(text)
     local escaped = name:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1')
-    return text:find('%f[%w_]' .. escaped .. '%f[^%w_]') ~= nil
+    return stripped:find('%f[%w_]' .. escaped .. '%f[^%w_]') ~= nil
 end
 
 local function pl_docLineTypeText(line)
@@ -1872,6 +1913,325 @@ local function pl_emitOperator(out, operatorName, docs, params)
     end
 end
 
+local function pl_tokenizeDocType(text)
+    local tokens = {}
+    local i = 1
+    local n = #text
+    local function push(kind, s, e)
+        tokens[#tokens + 1] = {
+            kind = kind,
+            start = s,
+            finish = e,
+            value = text:sub(s, e),
+        }
+    end
+    while i <= n do
+        local c = text:sub(i, i)
+        if c:match('%s') then
+            i = i + 1
+        elseif c == '"' or c == "'" then
+            local s = i
+            local quote = c
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch == '\\' then
+                    i = i + 2
+                elseif ch == quote then
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            push('string', s, math.min(i - 1, n))
+        elseif c == '`' then
+            local s = i
+            i = i + 1
+            while i <= n and text:sub(i, i) ~= '`' do
+                i = i + 1
+            end
+            if i <= n then i = i + 1 end
+            push('code', s, math.min(i - 1, n))
+        elseif c == '[' and (text:sub(i + 1, i + 1) == '[' or text:sub(i + 1, i + 1) == '=') then
+            local s = i
+            local e = skipLongBracket(text, i)
+            i = e or (i + 1)
+            push('string', s, math.min(i - 1, n))
+        elseif text:sub(i, i + 3) == '...' then
+            push('symbol', i, i + 2)
+            i = i + 3
+        elseif text:sub(i, i + 1) == '..' then
+            push('symbol', i, i + 1)
+            i = i + 2
+        elseif text:sub(i, i + 1) == '[]' then
+            push('symbol', i, i + 1)
+            i = i + 2
+        elseif c:match('[%a_]') then
+            local s = i
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch:match('[%w_%.%-%*]') then
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            push('name', s, i - 1)
+        elseif c:match('%d') or (c == '-' and text:sub(i + 1, i + 1):match('%d')) then
+            local s = i
+            if c == '-' then i = i + 1 end
+            while i <= n and text:sub(i, i):match('%d') do
+                i = i + 1
+            end
+            push('integer', s, i - 1)
+        else
+            push('symbol', i, i)
+            i = i + 1
+        end
+    end
+    return tokens
+end
+
+local function pl_extractDocType(text)
+    if not text then return nil end
+    text = text:gsub('^%s+', '')
+    local tokens = pl_tokenizeDocType(text)
+    if #tokens == 0 then return nil end
+
+    local pos = 1
+    local parseType, parseTypeUnit, parseFunctionType
+
+    local function consume()
+        local t = tokens[pos]
+        pos = pos + 1
+        return t
+    end
+
+    local function consumeSymbol(sym)
+        local t = tokens[pos]
+        if t and t.kind == 'symbol' and t.value == sym then
+            pos = pos + 1
+            return t
+        end
+        return nil
+    end
+
+    local function consumeBalanced()
+        local open = tokens[pos]
+        if not open or open.kind ~= 'symbol'
+            or (open.value ~= '(' and open.value ~= '{') then
+            return nil
+        end
+        local stack = { open.value == '(' and ')' or '}' }
+        pos = pos + 1
+        local last = open
+        while pos <= #tokens do
+            local t = tokens[pos]
+            if t.kind == 'symbol' and (t.value == '(' or t.value == '{' or t.value == '[') then
+                stack[#stack + 1] = (t.value == '(' and ')')
+                    or (t.value == '{' and '}') or ']'
+                last = t
+                pos = pos + 1
+            elseif t.kind == 'symbol'
+                and (t.value == ')' or t.value == '}' or t.value == ']') then
+                if stack[#stack] ~= t.value then return nil end
+                stack[#stack] = nil
+                last = t
+                pos = pos + 1
+                if #stack == 0 then return last end
+            else
+                last = t
+                pos = pos + 1
+            end
+        end
+        return nil
+    end
+
+    parseFunctionType = function()
+        local keep = pos
+        local funToken = tokens[pos]
+        if not funToken or funToken.kind ~= 'name' or funToken.value ~= 'fun' then
+            return nil
+        end
+        pos = pos + 1
+        if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '<' then
+            local saveSigns = pos
+            pos = pos + 1
+            local parsed = parseType()
+            if parsed then
+                while consumeSymbol(',') do
+                    if not parseType() then
+                        parsed = nil
+                        break
+                    end
+                end
+            end
+            if not parsed or not consumeSymbol('>') then
+                pos = saveSigns
+            end
+        end
+        local open = tokens[pos]
+        if not (open and open.kind == 'symbol' and open.value == '(') then
+            pos = keep
+            return nil
+        end
+        local close = consumeBalanced()
+        if not close then
+            pos = keep
+            return nil
+        end
+        local last = close
+        if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == ':' then
+            pos = pos + 1
+            local ret
+            if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '(' then
+                ret = consumeBalanced()
+            else
+                ret = parseType()
+                if ret and tokens[pos] and tokens[pos].kind == 'symbol'
+                    and tokens[pos].value == ':' then
+                    pos = pos + 1
+                    local namedRet = parseType()
+                    if namedRet then ret = namedRet end
+                end
+                while ret and tokens[pos] and tokens[pos].kind == 'symbol'
+                    and tokens[pos].value == ',' do
+                    local saveComma = pos
+                    pos = pos + 1
+                    local nextRet = parseType()
+                    if nextRet then
+                        if tokens[pos] and tokens[pos].kind == 'symbol'
+                            and tokens[pos].value == ':' then
+                            pos = pos + 1
+                            nextRet = parseType() or nextRet
+                        end
+                        ret = nextRet
+                    else
+                        pos = saveComma
+                        break
+                    end
+                end
+            end
+            if ret then last = ret end
+        end
+        return last, 'function'
+    end
+
+    parseTypeUnit = function()
+        local t = tokens[pos]
+        if not t then return nil end
+        if t.kind == 'name' and t.value == 'async' then
+            local nt = tokens[pos + 1]
+            if nt and nt.kind == 'name' and nt.value == 'fun' then
+                local save = pos
+                pos = pos + 1
+                local last, kind = parseFunctionType()
+                if last then return last, kind end
+                pos = save
+            end
+        end
+        t = tokens[pos]
+        if not t then return nil end
+        local last
+        local kind = 'other'
+        if t.kind == 'name' and t.value == 'fun' then
+            local save = pos
+            local fLast, fKind = parseFunctionType()
+            if fLast then
+                last = fLast
+                kind = fKind or 'function'
+            else
+                pos = save
+            end
+        end
+        if not last then
+            t = tokens[pos]
+            if not t then return nil end
+            if t.kind == 'symbol' and (t.value == '{' or t.value == '(') then
+                local saved = pos
+                last = consumeBalanced()
+                if not last then
+                    pos = saved
+                    return nil
+                end
+            elseif t.kind == 'string' or t.kind == 'integer' or t.kind == 'code' then
+                last = consume()
+            elseif t.kind == 'name' then
+                last = consume()
+                while tokens[pos] and tokens[pos].kind == 'code'
+                    and tokens[pos].start == last.finish + 1 do
+                    last = consume()
+                end
+            elseif t.kind == 'symbol' and t.value == '...' then
+                last = consume()
+            else
+                return nil
+            end
+        end
+        while tokens[pos] do
+            local nxt = tokens[pos]
+            if nxt.kind == 'symbol' and nxt.value == '<' then
+                local save = pos
+                pos = pos + 1
+                local ok = parseType() ~= nil
+                if ok then
+                    while tokens[pos] and tokens[pos].kind == 'symbol'
+                        and tokens[pos].value == ',' do
+                        pos = pos + 1
+                        if not parseType() then
+                            ok = false
+                            break
+                        end
+                    end
+                end
+                local close = ok and consumeSymbol('>') or nil
+                if close then
+                    last = close
+                else
+                    pos = save
+                    break
+                end
+            elseif nxt.kind == 'symbol' and nxt.value == '[]' then
+                last = consume()
+            else
+                break
+            end
+        end
+        return last, kind
+    end
+
+    parseType = function()
+        local last, kind = parseTypeUnit()
+        if not last then return nil end
+        local unitCount = 1
+        while tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '|' do
+            local save = pos
+            pos = pos + 1
+            local unitLast = parseTypeUnit()
+            if unitLast then
+                last = unitLast
+                unitCount = unitCount + 1
+            else
+                pos = save
+                break
+            end
+        end
+        local outerOptional = false
+        if consumeSymbol('?') then
+            outerOptional = true
+            last = tokens[pos - 1]
+        end
+        return last, outerOptional, (unitCount > 1 or kind == 'function')
+    end
+
+    local last, outerOptional, compound = parseType()
+    if not last then return nil end
+    local typ = text:sub(tokens[1].start, last.finish)
+    return typ, outerOptional, compound
+end
+
 local function pl_declareFieldNameType(line)
     local spec = line:match('^%-%-%-@field%s+(.+)$')
     if not spec then return nil, nil end
@@ -1880,15 +2240,24 @@ local function pl_declareFieldNameType(line)
         or first == 'private' or first == 'package' then
         spec = rest
     end
-    local name, optional, typ = spec:match('^([%w_]+)(%??)%s+(.+)$')
-    if name and typ then
-        typ = typ:gsub('%s+$', '')
-        if optional == '?' and typ:sub(-1) ~= '?' then
+    local name, optional, typText = spec:match('^([%w_]+)(%??)%s+(.+)$')
+    if not (name and typText) then return nil, nil end
+    local typ, isOptional, compound = pl_extractDocType(typText)
+    if not typ then
+        typ = typText:gsub('%s+$', '')
+        isOptional = typ:sub(-1) == '?'
+        compound = typ:find('|', 1, true) ~= nil
+            or typ:match('^fun%f[%W]') ~= nil
+            or typ:match('^async%s+fun%f[%W]') ~= nil
+    end
+    if optional == '?' and not isOptional then
+        if compound then
+            typ = '(' .. typ .. ')?'
+        else
             typ = typ .. '?'
         end
-        return name, typ
     end
-    return nil, nil
+    return name, typ
 end
 
 -- 从类体字段声明和 getter 返回值建立属性类型索引。
@@ -2485,32 +2854,31 @@ local function pl_resolveClassGenericSpecs(classGenerics, methods, declareFields
     local declared = pl_genericSpecs(ctor.docs)
     if #declared == 0 then return {} end
 
-    local typeLines = {}
+    local typeTexts = {}
     for _, line in ipairs(ctor.docs or {}) do
         if not line:match('^%-%-%-@generic%s') and not line:match('^%-%-%-@generic$') then
-            typeLines[#typeLines + 1] = line
+            local typeText = pl_docLineTypeText(line)
+            if typeText then
+                typeTexts[#typeTexts + 1] = typeText
+            end
         end
     end
     for _, df in ipairs(declareFields or {}) do
-        typeLines[#typeLines + 1] = df
+        local _, fieldType = pl_declareFieldNameType(df)
+        if fieldType then
+            typeTexts[#typeTexts + 1] = fieldType
+        end
     end
 
     local used = {}
     local usedCount = 0
     for _, spec in ipairs(declared) do
-        local found = false
-        for _, line in ipairs(typeLines) do
-            for word in line:gmatch('[%a_][%w_]*') do
-                if word == spec.name then
-                    found = true
-                    break
-                end
+        for _, typeText in ipairs(typeTexts) do
+            if pl_textReferencesName(typeText, spec.name) then
+                used[spec.name] = true
+                usedCount = usedCount + 1
+                break
             end
-            if found then break end
-        end
-        if found then
-            used[spec.name] = true
-            usedCount = usedCount + 1
         end
     end
     if usedCount == 0 then return declared end
