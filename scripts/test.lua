@@ -32,7 +32,7 @@ local function trim(s) return (s:gsub('^%s+', ''):gsub('%s+$', '')) end
 local function readFile(path)
     local f = io.open(path, 'rb')
     if not f then return nil end
-    local s = f:read('a')
+    local s = f:read('*a')
     f:close()
     return s
 end
@@ -46,7 +46,7 @@ end
 local function run(cmd)
     local f = io.popen(cmd)
     if not f then return '' end
-    local out = f:read('a')
+    local out = f:read('*a')
     f:close()
     return out or ''
 end
