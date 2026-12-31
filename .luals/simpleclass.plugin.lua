@@ -102,19 +102,28 @@ local function findBraceEnd(text, startPos)
 end
 
 -- 若 collect 提供，则把类体表层出现的单行 `---@field ...` 注释收集为类字段声明（透传至 ---@class 块）
-local function skipCommentsAndWhitespace(body, i, collect)
+local function skipCommentsAndWhitespace(body, i, collect, generics)
     local n = #body
     while i <= n do
         local c = body:sub(i, i)
         if c:match('%s') or c == ';' or c == ',' then
             i = i + 1
         elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
-            if collect then
+            if collect or generics then
                 local cl = body:sub(i)
                 local ce = cl:find('\n', 1, true) or (#cl + 1)
                 local lineTxt = (cl:sub(1, ce - 1)):gsub('^%s+', '')
-                if lineTxt:match('^%-%-%-@field') then
+                if collect and lineTxt:match('^%-%-%-@field') then
                     collect[#collect + 1] = lineTxt
+                elseif generics and lineTxt:match('^%-%-%-@generic%s') then
+                    local lineStart = i
+                    while lineStart > 1 and body:sub(lineStart - 1, lineStart - 1) ~= '\n' do
+                        lineStart = lineStart - 1
+                    end
+                    generics[#generics + 1] = {
+                        text = lineTxt,
+                        start = lineStart,
+                    }
                 end
             end
             i = skipComment(body, i)
@@ -414,12 +423,13 @@ local function parseMethods(body, aliasNames)
     local methods = {}
     local fields = {}
     local declareFields = {}
+    local classGenerics = {}
     local aliases = {}
     local declaredProperties = {}
     local n = #body
     local i = 1
     while i <= n do
-        i = skipCommentsAndWhitespace(body, i, declareFields)
+        i = skipCommentsAndWhitespace(body, i, declareFields, classGenerics)
         if i > n then break end
 
         local aliasEntry, aliasEnd = parseAliasEntry(body, i, aliasNames or {})
@@ -474,7 +484,8 @@ local function parseMethods(body, aliasNames)
                 local line = body:sub(lineStart, lineEnd)
                 local tline = line:gsub('^%s+', '')
                 if tline:match('^%-%-%-@field') then
-                    -- ---@field 已被前进扫描收集为类字段声明，不再挂到方法/字段的 docs 上
+                    -- ---@field 属于类字段声明而非函数文档，并截断其上方注解
+                    break
                 elseif line:match('^%s*---') then
                     table.insert(commentLines, 1, tline)
                     table.insert(docLines, 1, {
@@ -643,7 +654,27 @@ local function parseMethods(body, aliasNames)
         end
     end
     end
-    return methods, fields, declareFields, aliases, declaredProperties
+
+    -- 只把顶层、且未附着于普通成员方法的 @generic 视为类级泛型声明。
+    local methodGenericStarts = {}
+    for _, method in ipairs(methods) do
+        for _, dl in ipairs(method.docLines or {}) do
+            if dl.text:match('^%-%-%-@generic%s') or dl.text:match('^%-%-%-@generic$') then
+                methodGenericStarts[dl.start] = true
+            end
+        end
+    end
+    local explicitGenerics = {}
+    for _, entry in ipairs(classGenerics) do
+        if type(entry) == 'table' then
+            if not methodGenericStarts[entry.start] then
+                explicitGenerics[#explicitGenerics + 1] = entry.text
+            end
+        else
+            explicitGenerics[#explicitGenerics + 1] = entry
+        end
+    end
+    return methods, fields, declareFields, aliases, declaredProperties, explicitGenerics
 end
 
 local function stripFirstParam(params)
@@ -865,14 +896,47 @@ local function pl_paramNames(params)
 end
 
 local function pl_overloadParts(line)
-    local funStart = line:find('fun%s*%(')
+    local funStart = line:find('fun', 1, true)
     if not funStart then return nil end
-    local open = line:find('%(', funStart)
-    local close = open and findMatchingParen(line, open)
+    local n = #line
+    local pos = funStart + 3
+    while pos <= n and line:sub(pos, pos):match('%s') do
+        pos = pos + 1
+    end
+    local generics
+    if line:sub(pos, pos) == '<' then
+        local depth = 0
+        local start = pos + 1
+        local i = pos
+        while i <= n do
+            local c = line:sub(i, i)
+            if c == '<' then
+                depth = depth + 1
+            elseif c == '>' then
+                depth = depth - 1
+                if depth == 0 then
+                    generics = line:sub(start, i - 1)
+                    pos = i + 1
+                    break
+                end
+            end
+            i = i + 1
+        end
+        if not generics then return nil end
+        while pos <= n and line:sub(pos, pos):match('%s') do
+            pos = pos + 1
+        end
+    end
+    if line:sub(pos, pos) ~= '(' then
+        pos = line:find('(', pos, true)
+        if not pos then return nil end
+    end
+    local open = pos
+    local close = findMatchingParen(line, open)
     if not close then return nil end
     local params = line:sub(open + 1, close - 1)
     local ret = line:sub(close + 1):match('^%s*:%s*(.-)%s*$')
-    return params, ret
+    return params, ret, generics, open
 end
 
 local function pl_splitFirstOverloadParam(params)
@@ -900,8 +964,8 @@ end
 -- Add or normalize the receiver in a user-written @overload signature.
 local function pl_normalizeOverloadLine(line, receiverName, receiverType, overloadReturnType)
     if not receiverType then return line end
-    local params, ret = pl_overloadParts(line)
-    if not params then return line end
+    local params, ret, _, open = pl_overloadParts(line)
+    if not params or not open then return line end
 
     local first, rest = pl_splitFirstOverloadParam(params)
     local firstName = first:match('^%s*([%w_]+)')
@@ -913,15 +977,196 @@ local function pl_normalizeOverloadLine(line, receiverName, receiverType, overlo
     end
     local normalized = first
     if rest ~= '' then normalized = normalized .. ', ' .. rest end
-    local funStart = line:find('fun%s*%(')
-    local open = line:find('%(', funStart)
-    local close = findMatchingParen(line, open)
     local prefix = line:sub(1, open)
     ret = overloadReturnType or ret
     return prefix .. normalized .. ')' .. (ret and ': ' .. ret or '')
 end
 
-local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType)
+local pl_genericSpecs, pl_genericNames
+
+local function pl_genericSpecText(spec)
+    return spec.bound and (spec.name .. ': ' .. spec.bound) or spec.name
+end
+
+local function pl_genericSpecListText(specs)
+    local parts = {}
+    for _, spec in ipairs(specs or {}) do
+        parts[#parts + 1] = pl_genericSpecText(spec)
+    end
+    return table.concat(parts, ', ')
+end
+
+local function pl_missingGenericSpecs(docs, classGenericSpecs)
+    if not classGenericSpecs or #classGenericSpecs == 0 then
+        return {}
+    end
+    local declared = {}
+    for _, spec in ipairs(pl_genericSpecs(docs or {})) do
+        declared[spec.name] = true
+    end
+    local missing = {}
+    for _, spec in ipairs(classGenericSpecs) do
+        if not declared[spec.name] then
+            missing[#missing + 1] = spec
+        end
+    end
+    return missing
+end
+
+local function pl_stripQuotedTypeText(text)
+    local out = {}
+    local i = 1
+    local n = #text
+    while i <= n do
+        local c = text:sub(i, i)
+        if c == '"' or c == "'" then
+            local quote = c
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch == '\\' then
+                    i = i + 2
+                elseif ch == quote then
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            out[#out + 1] = ' '
+        elseif c == '`' then
+            i = i + 1
+            while i <= n and text:sub(i, i) ~= '`' do
+                i = i + 1
+            end
+            if i <= n then i = i + 1 end
+            out[#out + 1] = ' '
+        elseif c == '[' and (text:sub(i + 1, i + 1) == '[' or text:sub(i + 1, i + 1) == '=') then
+            local e = skipLongBracket(text, i)
+            i = e or (i + 1)
+            out[#out + 1] = ' '
+        else
+            out[#out + 1] = c
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+local function pl_textReferencesName(text, name)
+    if not text or not name or name == '' then return false end
+    local stripped = pl_stripQuotedTypeText(text)
+    local escaped = name:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1')
+    return stripped:find('%f[%w_]' .. escaped .. '%f[^%w_]') ~= nil
+end
+
+local function pl_docLineTypeText(line)
+    local tag, rest = line:match('^%-%-%-@([%w_]+)%s*(.*)$')
+    if not tag or tag == 'generic' then
+        return nil
+    end
+    if tag == 'param' then
+        rest = rest:gsub('^%S+%s*', '')
+    end
+    if rest == '' then
+        return nil
+    end
+    return rest
+end
+
+local function pl_missingReferencedGenerics(docs, classGenericSpecs)
+    local missing = pl_missingGenericSpecs(docs, classGenericSpecs)
+    if #missing == 0 then return missing end
+    local used = {}
+    local function markBoundDependencies()
+        local changed = true
+        while changed do
+            changed = false
+            for _, spec in ipairs(missing) do
+                if used[spec.name] and spec.bound then
+                    for _, dep in ipairs(missing) do
+                        if not used[dep.name]
+                            and pl_textReferencesName(spec.bound, dep.name) then
+                            used[dep.name] = true
+                            changed = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for _, line in ipairs(docs or {}) do
+        local typeText = pl_docLineTypeText(line)
+        if typeText then
+            for _, spec in ipairs(missing) do
+                if not used[spec.name]
+                    and pl_textReferencesName(typeText, spec.name) then
+                    used[spec.name] = true
+                end
+            end
+        end
+    end
+    -- 已写入方法文档的泛型约束（如 V: K）也可能依赖缺失的类泛型。
+    for _, spec in ipairs(pl_genericSpecs(docs or {})) do
+        if spec.bound then
+            for _, dep in ipairs(missing) do
+                if not used[dep.name]
+                    and pl_textReferencesName(spec.bound, dep.name) then
+                    used[dep.name] = true
+                end
+            end
+        end
+    end
+    markBoundDependencies()
+    local result = {}
+    for _, spec in ipairs(missing) do
+        if used[spec.name] then
+            result[#result + 1] = spec
+        end
+    end
+    return result
+end
+
+-- Add class-level generics to source method docs only when those docs actually
+-- reference the generic without declaring it. Otherwise a virtual AST doc
+-- binds inferred params/self without changing the user's source text.
+local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericSpecs)
+    local missingGenerics = pl_missingReferencedGenerics(method.docs, classGenericSpecs)
+    if #missingGenerics == 0 then return end
+    local genericLine = '---@generic ' .. pl_genericSpecListText(missingGenerics)
+
+    local docLines = method.docLines or {}
+    if #docLines > 0 then
+        local dl = docLines[1]
+        local abs = braceStart + dl.start
+        diffs[#diffs + 1] = {
+            start  = abs,
+            finish = abs - 1,
+            text   = dl.indent .. genericLine .. '\n',
+        }
+        return
+    end
+
+    local fieldAbs = braceStart + method.sourceStart
+    local lineStart = fieldAbs
+    while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1) ~= '\n' do
+        lineStart = lineStart - 1
+    end
+    local beforeField = text:sub(lineStart, fieldAbs - 1)
+    local fieldOnOwnLine = beforeField:match('^[ \t]*$') ~= nil
+    local fieldIndent = beforeField:match('^[ \t]*') or ''
+    if not fieldOnOwnLine and fieldIndent == '' then
+        fieldIndent = '    '
+    end
+    local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
+    diffs[#diffs + 1] = {
+        start  = fieldAbs,
+        finish = fieldAbs - 1,
+        text   = insertPrefix .. genericLine .. '\n' .. fieldIndent,
+    }
+end
+
+local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType, classGenericSpecs)
     local docs = {}
     local receiverName = getFirstParamName(method.params) or 'self'
     for _, line in ipairs(method.docs or {}) do
@@ -935,11 +1180,20 @@ local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnTyp
             docs[#docs + 1] = line
         end
     end
+    local missingGenerics = pl_missingGenericSpecs(method.docs, classGenericSpecs)
+    if #missingGenerics > 0 then
+        table.insert(docs, 1, '---@generic ' .. pl_genericSpecListText(missingGenerics))
+    end
     return docs
 end
 
 -- Emit a callable type for the constructor without its receiver parameter.
-local function pl_constructorAlias(className, method, receiverType)
+local function pl_constructorAlias(className, method, receiverType, returnType, genericNames)
+    returnType = returnType or className
+    local funGeneric = ''
+    if genericNames and #genericNames > 0 then
+        funGeneric = '<' .. table.concat(genericNames, ', ') .. '>'
+    end
     local params = method and stripFirstParam(method.params) or ''
     local names = pl_paramNames(params)
     local documented = {}
@@ -978,26 +1232,53 @@ local function pl_constructorAlias(className, method, receiverType)
         if line:match('^%-%-%-@overload%s') then
             local normalized = pl_normalizeOverloadLine(
                 line, receiverName, receiverType or className .. '.class')
-            local overloadParams = pl_overloadParts(normalized)
+            local overloadParams, overloadRet, overloadGenericText =
+                pl_overloadParts(normalized)
             if overloadParams then
                 local first, rest = pl_splitFirstOverloadParam(overloadParams)
                 local firstName = first:match('^%s*([%w_]+)')
                 if firstName == 'self' or firstName == 'cls' then
                     overloadParams = rest
                 end
-                overloads[#overloads + 1] = '---| fun('
-                    .. overloadParams .. '): ' .. className
+                local resolvedRet = overloadRet or returnType
+                local overloadGenerics = {}
+                local seenOverloadGeneric = {}
+                local function addOverloadGeneric(name)
+                    if name and name ~= '' and not seenOverloadGeneric[name] then
+                        seenOverloadGeneric[name] = true
+                        overloadGenerics[#overloadGenerics + 1] = name
+                    end
+                end
+                local ownGenerics = {}
+                if overloadGenericText and overloadGenericText ~= '' then
+                    ownGenerics = pl_genericNames({
+                        '---@generic ' .. overloadGenericText,
+                    })
+                end
+                local typeText = overloadParams .. ' ' .. resolvedRet
+                for _, name in ipairs(genericNames or {}) do
+                    if pl_textReferencesName(typeText, name) then
+                        addOverloadGeneric(name)
+                    end
+                end
+                for _, name in ipairs(ownGenerics) do
+                    addOverloadGeneric(name)
+                end
+                local overloadFunGeneric = #overloadGenerics > 0
+                    and ('<' .. table.concat(overloadGenerics, ', ') .. '>') or ''
+                overloads[#overloads + 1] = '---| fun' .. overloadFunGeneric .. '('
+                    .. overloadParams .. '): ' .. resolvedRet
             end
         end
     end
 
     if #overloads == 0 then
-        return '---@alias ' .. className .. '.constructor fun('
-            .. baseParams .. '): ' .. className
+        return '---@alias ' .. className .. '.constructor fun' .. funGeneric
+            .. '(' .. baseParams .. '): ' .. returnType
     end
     local out = {
         '---@alias ' .. className .. '.constructor',
-        '---| fun(' .. baseParams .. '): ' .. className,
+        '---| fun' .. funGeneric .. '(' .. baseParams .. '): ' .. returnType,
     }
     for _, line in ipairs(overloads) do out[#out + 1] = line end
     return table.concat(out, '\n')
@@ -1010,6 +1291,586 @@ local function pl_methodReturn(docs)
         if ret then return ret end
     end
     return nil
+end
+
+local function pl_startsFunctionType(prefix)
+    local trimmed = prefix:gsub('^%s+', '')
+    return trimmed:match('^fun%f[^%w_]') ~= nil
+        or trimmed:match('^async%s+fun%f[^%w_]') ~= nil
+end
+
+local function pl_docTypePrefix(text)
+    local depth = 0
+    local n = #text
+    local i = 1
+    local quote = nil
+    local inFunReturn = false
+    while i <= n do
+        local c = text:sub(i, i)
+        if quote then
+            if c == '\\' and i < n then
+                i = i + 2
+            elseif c == quote then
+                quote = nil
+                i = i + 1
+            else
+                i = i + 1
+            end
+        elseif c == '"' or c == "'" or c == '`' then
+            quote = c
+            i = i + 1
+        else
+            if c == '(' or c == '[' or c == '{' or c == '<' then
+                depth = depth + 1
+                i = i + 1
+            elseif c == ')' or c == ']' or c == '}' or c == '>' then
+                if depth > 0 then depth = depth - 1 end
+                i = i + 1
+            elseif c == ':' and depth == 0 and not inFunReturn then
+                if pl_startsFunctionType(text:sub(1, i - 1)) then
+                    inFunReturn = true
+                end
+                i = i + 1
+            elseif (c == ' ' or c == '\t') and depth == 0 then
+                local j = i
+                while j <= n and (text:sub(j, j) == ' ' or text:sub(j, j) == '\t') do
+                    j = j + 1
+                end
+                local prevC = text:sub(i - 1, i - 1)
+                local nextC = text:sub(j, j)
+                local continues = nextC == '|' or nextC == '&'
+                    or prevC == '|' or prevC == '&'
+                    or (inFunReturn and prevC == ':')
+                if continues then
+                    i = j
+                else
+                    break
+                end
+            else
+                i = i + 1
+            end
+        end
+    end
+    local typ = text:sub(1, i - 1):gsub('%s+$', '')
+    if typ == '' then return nil end
+    return typ
+end
+
+local function pl_docsParamTypes(docs)
+    local types = {}
+    for _, line in ipairs(docs or {}) do
+        local name, rest = line:match('^%-%-%-@param%s+([%w_]+)%s+(.*)$')
+        local optional = false
+        if not name then
+            name, rest = line:match('^%-%-%-@param%s+([%w_]+)%?%s+(.*)$')
+            optional = name ~= nil
+        end
+        if name and rest then
+            local typ = pl_docTypePrefix(rest)
+            if typ then
+                if optional and typ ~= 'nil' then
+                    if typ:find('[%s%(%)]') or typ:find('|') then
+                        typ = '(' .. typ .. ')'
+                    end
+                    typ = typ .. '|nil'
+                end
+                types[name] = typ
+            end
+        end
+    end
+    return types
+end
+
+local function pl_tokenizeBody(body)
+    local tokens = {}
+    local i = 1
+    local n = #body
+    local line = 1
+    local function countNewlines(text)
+        local _, count = text:gsub('\n', '')
+        return count
+    end
+    while i <= n do
+        local c = body:sub(i, i)
+        if c == '\n' then
+            line = line + 1
+            i = i + 1
+        elseif c == ' ' or c == '\t' or c == '\r' or c == '\f' or c == '\v' then
+            i = i + 1
+        elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
+            local e = skipComment(body, i)
+            line = line + countNewlines(body:sub(i, e - 1))
+            i = e
+        elseif c == '"' or c == "'" then
+            local startLine = line
+            local e = skipShortString(body, i)
+            line = line + countNewlines(body:sub(i, e - 1))
+            tokens[#tokens + 1] = { kind = 'string', value = 'string', line = startLine }
+            i = e
+        elseif c == '[' and (body:sub(i + 1, i + 1) == '[' or body:sub(i + 1, i + 1) == '=') then
+            local e = skipLongBracket(body, i)
+            if e then
+                local startLine = line
+                line = line + countNewlines(body:sub(i, e - 1))
+                tokens[#tokens + 1] = { kind = 'string', value = 'string', line = startLine }
+                i = e
+            else
+                tokens[#tokens + 1] = { kind = 'symbol', value = '[', line = line }
+                i = i + 1
+            end
+        elseif c:match('[%a_]') then
+            local word = body:match('^[%a_][%w_]*', i)
+            tokens[#tokens + 1] = { kind = 'word', value = word, line = line }
+            i = i + #word
+        elseif c:match('%d') or (c == '.' and body:sub(i + 1, i + 1):match('%d')) then
+            local rest = body:sub(i)
+            local num = rest:match('^0[xX][%x%.]+[pP][%+%-]?%d+')
+                or rest:match('^0[xX][%x%.]+')
+                or rest:match('^%d+%.?%d*[eE][%+%-]?%d+')
+                or rest:match('^%d+%.?%d*')
+                or rest:match('^%.%d+[eE][%+%-]?%d+')
+                or rest:match('^%.%d+')
+            if num and num ~= '' then
+                tokens[#tokens + 1] = { kind = 'number', value = num, line = line }
+                i = i + #num
+            else
+                tokens[#tokens + 1] = { kind = 'symbol', value = c, line = line }
+                i = i + 1
+            end
+        else
+            tokens[#tokens + 1] = { kind = 'symbol', value = c, line = line }
+            i = i + 1
+        end
+    end
+    return tokens
+end
+
+local pl_bodyContinuationSymbols = {
+    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
+    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
+    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
+}
+
+local function pl_blockKind(tok)
+    if tok and tok.kind == 'word' then
+        local v = tok.value
+        if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+            return v
+        end
+    end
+    return nil
+end
+
+local function pl_findBlockEnd(tokens, startIdx)
+    local kind = pl_blockKind(tokens[startIdx])
+    if not kind then return nil end
+    local stack = { kind }
+    local i = startIdx + 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+                stack[#stack + 1] = v
+            elseif v == 'end' then
+                if stack[#stack] ~= 'repeat' then
+                    stack[#stack] = nil
+                    if #stack == 0 then return i end
+                end
+            elseif v == 'until' then
+                if stack[#stack] == 'repeat' then
+                    stack[#stack] = nil
+                    if #stack == 0 then return i end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return nil
+end
+
+local function pl_findLoopEnd(tokens, startIdx)
+    local i = startIdx + 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'do' then
+                return pl_findBlockEnd(tokens, i)
+            elseif v == 'function' or v == 'if' or v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e then return nil end
+                i = e
+            end
+        end
+        i = i + 1
+    end
+    return nil
+end
+
+local function pl_splitIfBranches(tokens, ifIdx, endIdx)
+    local branches = {}
+    local hasElse = false
+    local branchStart = ifIdx + 1
+    local i = ifIdx + 1
+    while i < endIdx do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e then return nil, false end
+                i = e
+            elseif v == 'elseif' or v == 'else' then
+                branches[#branches + 1] = { branchStart, i - 1 }
+                if v == 'else' then hasElse = true end
+                branchStart = i + 1
+            end
+        end
+        i = i + 1
+    end
+    branches[#branches + 1] = { branchStart, endIdx - 1 }
+    return branches, hasElse
+end
+
+local pl_blockAlwaysReturns
+pl_blockAlwaysReturns = function(tokens, startIdx, endIdx)
+    local i = startIdx
+    while i <= endIdx do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'return' then
+                return true
+            elseif v == 'if' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                local branches, hasElse = pl_splitIfBranches(tokens, i, e)
+                if branches and hasElse then
+                    local allReturn = true
+                    for _, br in ipairs(branches) do
+                        if not pl_blockAlwaysReturns(tokens, br[1], br[2]) then
+                            allReturn = false
+                            break
+                        end
+                    end
+                    if allReturn then return true end
+                end
+                i = e + 1
+            elseif v == 'do' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                if pl_blockAlwaysReturns(tokens, i + 1, e - 1) then return true end
+                i = e + 1
+            elseif v == 'while' or v == 'for' then
+                local e = pl_findLoopEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                i = e + 1
+            elseif v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                if pl_blockAlwaysReturns(tokens, i + 1, e - 1) then return true end
+                i = e + 1
+            elseif v == 'function' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                i = e + 1
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+    return false
+end
+
+local function pl_bodyUnsafeNames(tokens)
+    local unsafe = {}
+    local n = #tokens
+    local function markAssignmentBefore(eqIdx)
+        local j = eqIdx - 1
+        while j >= 1 do
+            local t = tokens[j]
+            if t.kind ~= 'word' then break end
+            local prev = tokens[j - 1]
+            if not (prev and prev.kind == 'symbol'
+                and (prev.value == '.' or prev.value == ':')) then
+                unsafe[t.value] = true
+            end
+            if prev and prev.kind == 'symbol' and prev.value == ',' then
+                j = j - 2
+            else
+                break
+            end
+        end
+    end
+    for i = 1, n do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'local' then
+                local j = i + 1
+                if tokens[j] and tokens[j].kind == 'word' and tokens[j].value == 'function' then
+                    j = j + 1
+                    if tokens[j] and tokens[j].kind == 'word' then
+                        unsafe[tokens[j].value] = true
+                    end
+                else
+                    while j <= n and tokens[j].kind == 'word' do
+                        unsafe[tokens[j].value] = true
+                        j = j + 1
+                        if tokens[j] and tokens[j].kind == 'symbol' and tokens[j].value == ',' then
+                            j = j + 1
+                        else
+                            break
+                        end
+                    end
+                end
+            elseif v == 'for' then
+                local j = i + 1
+                while j <= n do
+                    local t = tokens[j]
+                    if t.kind == 'word' then
+                        if t.value == 'in' then break end
+                        unsafe[t.value] = true
+                    elseif t.kind == 'symbol' and t.value == '=' then
+                        break
+                    elseif not (t.kind == 'symbol' and t.value == ',') then
+                        break
+                    end
+                    j = j + 1
+                end
+            end
+        elseif tok.kind == 'symbol' and tok.value == '=' then
+            local prev = tokens[i - 1]
+            local nextTok = tokens[i + 1]
+            local isComparison = (prev and prev.kind == 'symbol' and prev.value == '=')
+                or (nextTok and nextTok.kind == 'symbol' and nextTok.value == '=')
+            if not isComparison then
+                markAssignmentBefore(i)
+            end
+        end
+    end
+    return unsafe
+end
+
+local function pl_bodyReturns(body)
+    local tokens = pl_tokenizeBody(body)
+    local stack = {}
+    local returns = {}
+    local function inNestedFunction()
+        for _, block in ipairs(stack) do
+            if block.kind == 'function' then return true end
+        end
+        return false
+    end
+    local i = 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'function' then
+                stack[#stack + 1] = { kind = 'function' }
+            elseif v == 'if' then
+                stack[#stack + 1] = { kind = 'if' }
+            elseif v == 'for' or v == 'while' then
+                stack[#stack + 1] = { kind = 'loop', hasDo = false }
+            elseif v == 'do' then
+                local top = stack[#stack]
+                if top and top.kind == 'loop' and not top.hasDo then
+                    top.hasDo = true
+                else
+                    stack[#stack + 1] = { kind = 'do' }
+                end
+            elseif v == 'repeat' then
+                stack[#stack + 1] = { kind = 'repeat' }
+            elseif v == 'until' then
+                if stack[#stack] and stack[#stack].kind == 'repeat' then
+                    stack[#stack] = nil
+                end
+            elseif v == 'end' then
+                if #stack > 0 then stack[#stack] = nil end
+            elseif v == 'return' and not inNestedFunction() then
+                local expr = {}
+                local j = i + 1
+                local depth = 0
+                local endedByLine = false
+                while j <= #tokens do
+                    local t = tokens[j]
+                    if t.line ~= tok.line then
+                        endedByLine = true
+                        break
+                    end
+                    if depth == 0 then
+                        if t.kind == 'symbol' and t.value == ';' then break end
+                        if t.kind == 'word' and (t.value == 'end'
+                            or t.value == 'else' or t.value == 'elseif'
+                            or t.value == 'until') then
+                            break
+                        end
+                    end
+                    if t.kind == 'symbol' and (t.value == '(' or t.value == '['
+                        or t.value == '{') then
+                        depth = depth + 1
+                    elseif t.kind == 'symbol' and (t.value == ')' or t.value == ']'
+                        or t.value == '}') then
+                        if depth > 0 then depth = depth - 1 end
+                    end
+                    expr[#expr + 1] = t
+                    j = j + 1
+                end
+                if depth > 0 then
+                    expr = {}
+                elseif endedByLine and j <= #tokens then
+                    local nextTok = tokens[j]
+                    local continues = nextTok.kind == 'symbol'
+                        and pl_bodyContinuationSymbols[nextTok.value] == true
+                    if not continues and nextTok.kind == 'word' then
+                        continues = nextTok.value == 'and' or nextTok.value == 'or'
+                    end
+                    if not continues and #expr > 0 then
+                        local prev = expr[#expr]
+                        if prev.kind == 'symbol'
+                            and pl_bodyContinuationSymbols[prev.value] == true then
+                            continues = true
+                        elseif prev.kind == 'word' and (
+                            prev.value == 'and' or prev.value == 'or') then
+                            continues = true
+                        end
+                    end
+                    if continues then expr = {} end
+                end
+                returns[#returns + 1] = expr
+            end
+        end
+        i = i + 1
+    end
+    return returns, tokens
+end
+
+local function pl_inferReturnTokenType(tokens, receiverName, instanceType, paramTypes, fieldTypes)
+    local function stripOuterParens(ts)
+        while #ts >= 2 and ts[1].kind == 'symbol' and ts[1].value == '('
+            and ts[#ts].kind == 'symbol' and ts[#ts].value == ')' do
+            local depth = 0
+            local closesAtEnd = true
+            for i = 1, #ts do
+                local t = ts[i]
+                if t.kind == 'symbol' then
+                    if t.value == '(' or t.value == '[' or t.value == '{' then
+                        depth = depth + 1
+                    elseif t.value == ')' or t.value == ']' or t.value == '}' then
+                        depth = depth - 1
+                        if depth == 0 and i < #ts then
+                            closesAtEnd = false
+                            break
+                        end
+                    end
+                end
+            end
+            if not closesAtEnd then break end
+            local inner = {}
+            for i = 2, #ts - 1 do inner[#inner + 1] = ts[i] end
+            ts = inner
+        end
+        return ts
+    end
+
+    local t = stripOuterParens(tokens)
+    if #t == 0 then return nil end
+    local depth = 0
+    for _, tk in ipairs(t) do
+        if tk.kind == 'symbol' then
+            if tk.value == '(' or tk.value == '[' or tk.value == '{' then
+                depth = depth + 1
+            elseif tk.value == ')' or tk.value == ']' or tk.value == '}' then
+                depth = depth - 1
+            elseif tk.value == ',' and depth == 0 then
+                return nil
+            end
+        end
+    end
+    if #t == 1 then
+        local tk = t[1]
+        if tk.kind == 'string' then return 'string' end
+        if tk.kind == 'number' then return 'number' end
+        if tk.kind == 'word' then
+            if tk.value == 'true' or tk.value == 'false' then return 'boolean' end
+            if tk.value == 'nil' then return 'nil' end
+            if tk.value == receiverName then return instanceType end
+            return paramTypes[tk.value]
+        end
+        return nil
+    end
+    if #t == 2 and t[1].kind == 'symbol' and t[1].value == '-'
+        and t[2].kind == 'number' then
+        return 'number'
+    end
+    if #t == 3 and t[1].kind == 'word' and t[1].value == receiverName
+        and t[2].kind == 'symbol' and t[2].value == '.'
+        and t[3].kind == 'word' then
+        return fieldTypes[t[3].value]
+    end
+    return nil
+end
+
+local function pl_inferMethodReturnType(method, classmeta, instanceType, allmeta)
+    if not method or not method.body or method.body == '' then return nil end
+    for _, line in ipairs(method.docs or {}) do
+        if line:match('^%-%-%-@return%s') or line:match('^%-%-%-@return$')
+            or line:match('^%-%-%-@overload%s')
+            or line:match('^%-%-%-@type%s') then
+            return nil
+        end
+    end
+    local returns, tokens = pl_bodyReturns(method.body)
+    if #returns == 0 then return nil end
+    local unsafe = pl_bodyUnsafeNames(tokens)
+    local paramTypes = pl_docsParamTypes(method.docs)
+    local receiverName = getFirstParamName(method.params) or 'self'
+    if unsafe[receiverName] then receiverName = nil end
+    if receiverName then paramTypes[receiverName] = nil end
+    for name in pairs(unsafe) do paramTypes[name] = nil end
+    local fieldTypes = {}
+    local seenMeta = {}
+    local function addFields(meta)
+        if not meta or seenMeta[meta] then return end
+        seenMeta[meta] = true
+        for name, typ in pairs(meta.fieldTypes or {}) do
+            if not fieldTypes[name] then fieldTypes[name] = typ end
+        end
+        if meta.parent and allmeta then
+            addFields(allmeta[meta.parent])
+        end
+    end
+    addFields(classmeta)
+    local types = {}
+    local seenType = {}
+    local hasNil = false
+    for _, expr in ipairs(returns) do
+        local typ = pl_inferReturnTokenType(
+            expr, receiverName, instanceType, paramTypes, fieldTypes)
+        if not typ then return nil end
+        if typ == 'nil' then
+            hasNil = true
+        elseif not seenType[typ] then
+            seenType[typ] = true
+            types[#types + 1] = typ
+        end
+    end
+    if not pl_blockAlwaysReturns(tokens, 1, #tokens) then
+        hasNil = true
+    end
+    if #types == 0 then return nil end
+    if hasNil then types[#types + 1] = 'nil' end
+    if #types == 1 then return types[1] end
+    for i, typ in ipairs(types) do
+        if typ:find('[%s%(%)]') or typ:find('|') then
+            types[i] = '(' .. typ .. ')'
+        end
+    end
+    return table.concat(types, '|')
 end
 
 -- 若除首参外所有参数都已标注 `@param <名> <类型>`，返回第 2 参数类型（二元操作符操作数）
@@ -1052,23 +1913,360 @@ local function pl_emitOperator(out, operatorName, docs, params)
     end
 end
 
+local function pl_tokenizeDocType(text)
+    local tokens = {}
+    local i = 1
+    local n = #text
+    local function push(kind, s, e)
+        tokens[#tokens + 1] = {
+            kind = kind,
+            start = s,
+            finish = e,
+            value = text:sub(s, e),
+        }
+    end
+    while i <= n do
+        local c = text:sub(i, i)
+        if c:match('%s') then
+            i = i + 1
+        elseif c == '"' or c == "'" then
+            local s = i
+            local quote = c
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch == '\\' then
+                    i = i + 2
+                elseif ch == quote then
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            push('string', s, math.min(i - 1, n))
+        elseif c == '`' then
+            local s = i
+            i = i + 1
+            while i <= n and text:sub(i, i) ~= '`' do
+                i = i + 1
+            end
+            if i <= n then i = i + 1 end
+            push('code', s, math.min(i - 1, n))
+        elseif c == '[' and (text:sub(i + 1, i + 1) == '[' or text:sub(i + 1, i + 1) == '=') then
+            local s = i
+            local e = skipLongBracket(text, i)
+            i = e or (i + 1)
+            push('string', s, math.min(i - 1, n))
+        elseif text:sub(i, i + 3) == '...' then
+            push('symbol', i, i + 2)
+            i = i + 3
+        elseif text:sub(i, i + 1) == '..' then
+            push('symbol', i, i + 1)
+            i = i + 2
+        elseif text:sub(i, i + 1) == '[]' then
+            push('symbol', i, i + 1)
+            i = i + 2
+        elseif c:match('[%a_]') then
+            local s = i
+            i = i + 1
+            while i <= n do
+                local ch = text:sub(i, i)
+                if ch:match('[%w_%.%-%*]') then
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            push('name', s, i - 1)
+        elseif c:match('%d') or (c == '-' and text:sub(i + 1, i + 1):match('%d')) then
+            local s = i
+            if c == '-' then i = i + 1 end
+            while i <= n and text:sub(i, i):match('%d') do
+                i = i + 1
+            end
+            push('integer', s, i - 1)
+        else
+            push('symbol', i, i)
+            i = i + 1
+        end
+    end
+    return tokens
+end
+
+local function pl_extractDocType(text)
+    if not text then return nil end
+    text = text:gsub('^%s+', '')
+    local tokens = pl_tokenizeDocType(text)
+    if #tokens == 0 then return nil end
+
+    local pos = 1
+    local parseType, parseTypeUnit, parseFunctionType
+
+    local function consume()
+        local t = tokens[pos]
+        pos = pos + 1
+        return t
+    end
+
+    local function consumeSymbol(sym)
+        local t = tokens[pos]
+        if t and t.kind == 'symbol' and t.value == sym then
+            pos = pos + 1
+            return t
+        end
+        return nil
+    end
+
+    local function consumeBalanced()
+        local open = tokens[pos]
+        if not open or open.kind ~= 'symbol'
+            or (open.value ~= '(' and open.value ~= '{') then
+            return nil
+        end
+        local stack = { open.value == '(' and ')' or '}' }
+        pos = pos + 1
+        local last = open
+        while pos <= #tokens do
+            local t = tokens[pos]
+            if t.kind == 'symbol' and (t.value == '(' or t.value == '{' or t.value == '[') then
+                stack[#stack + 1] = (t.value == '(' and ')')
+                    or (t.value == '{' and '}') or ']'
+                last = t
+                pos = pos + 1
+            elseif t.kind == 'symbol'
+                and (t.value == ')' or t.value == '}' or t.value == ']') then
+                if stack[#stack] ~= t.value then return nil end
+                stack[#stack] = nil
+                last = t
+                pos = pos + 1
+                if #stack == 0 then return last end
+            else
+                last = t
+                pos = pos + 1
+            end
+        end
+        return nil
+    end
+
+    parseFunctionType = function()
+        local keep = pos
+        local funToken = tokens[pos]
+        if not funToken or funToken.kind ~= 'name' or funToken.value ~= 'fun' then
+            return nil
+        end
+        pos = pos + 1
+        if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '<' then
+            local saveSigns = pos
+            pos = pos + 1
+            local parsed = parseType()
+            if parsed then
+                while consumeSymbol(',') do
+                    if not parseType() then
+                        parsed = nil
+                        break
+                    end
+                end
+            end
+            if not parsed or not consumeSymbol('>') then
+                pos = saveSigns
+            end
+        end
+        local open = tokens[pos]
+        if not (open and open.kind == 'symbol' and open.value == '(') then
+            pos = keep
+            return nil
+        end
+        local close = consumeBalanced()
+        if not close then
+            pos = keep
+            return nil
+        end
+        local last = close
+        if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == ':' then
+            pos = pos + 1
+            local ret
+            if tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '(' then
+                ret = consumeBalanced()
+            else
+                ret = parseType()
+                if ret and tokens[pos] and tokens[pos].kind == 'symbol'
+                    and tokens[pos].value == ':' then
+                    pos = pos + 1
+                    local namedRet = parseType()
+                    if namedRet then ret = namedRet end
+                end
+                while ret and tokens[pos] and tokens[pos].kind == 'symbol'
+                    and tokens[pos].value == ',' do
+                    local saveComma = pos
+                    pos = pos + 1
+                    local nextRet = parseType()
+                    if nextRet then
+                        if tokens[pos] and tokens[pos].kind == 'symbol'
+                            and tokens[pos].value == ':' then
+                            pos = pos + 1
+                            nextRet = parseType() or nextRet
+                        end
+                        ret = nextRet
+                    else
+                        pos = saveComma
+                        break
+                    end
+                end
+            end
+            if ret then last = ret end
+        end
+        return last, 'function'
+    end
+
+    parseTypeUnit = function()
+        local t = tokens[pos]
+        if not t then return nil end
+        if t.kind == 'name' and t.value == 'async' then
+            local nt = tokens[pos + 1]
+            if nt and nt.kind == 'name' and nt.value == 'fun' then
+                local save = pos
+                pos = pos + 1
+                local last, kind = parseFunctionType()
+                if last then return last, kind end
+                pos = save
+            end
+        end
+        t = tokens[pos]
+        if not t then return nil end
+        local last
+        local kind = 'other'
+        if t.kind == 'name' and t.value == 'fun' then
+            local save = pos
+            local fLast, fKind = parseFunctionType()
+            if fLast then
+                last = fLast
+                kind = fKind or 'function'
+            else
+                pos = save
+            end
+        end
+        if not last then
+            t = tokens[pos]
+            if not t then return nil end
+            if t.kind == 'symbol' and (t.value == '{' or t.value == '(') then
+                local saved = pos
+                last = consumeBalanced()
+                if not last then
+                    pos = saved
+                    return nil
+                end
+            elseif t.kind == 'string' or t.kind == 'integer' or t.kind == 'code' then
+                last = consume()
+            elseif t.kind == 'name' then
+                last = consume()
+                while tokens[pos] and tokens[pos].kind == 'code'
+                    and tokens[pos].start == last.finish + 1 do
+                    last = consume()
+                end
+            elseif t.kind == 'symbol' and t.value == '...' then
+                last = consume()
+            else
+                return nil
+            end
+        end
+        while tokens[pos] do
+            local nxt = tokens[pos]
+            if nxt.kind == 'symbol' and nxt.value == '<' then
+                local save = pos
+                pos = pos + 1
+                local ok = parseType() ~= nil
+                if ok then
+                    while tokens[pos] and tokens[pos].kind == 'symbol'
+                        and tokens[pos].value == ',' do
+                        pos = pos + 1
+                        if not parseType() then
+                            ok = false
+                            break
+                        end
+                    end
+                end
+                local close = ok and consumeSymbol('>') or nil
+                if close then
+                    last = close
+                else
+                    pos = save
+                    break
+                end
+            elseif nxt.kind == 'symbol' and nxt.value == '[]' then
+                last = consume()
+            else
+                break
+            end
+        end
+        return last, kind
+    end
+
+    parseType = function()
+        local last, kind = parseTypeUnit()
+        if not last then return nil end
+        local unitCount = 1
+        while tokens[pos] and tokens[pos].kind == 'symbol' and tokens[pos].value == '|' do
+            local save = pos
+            pos = pos + 1
+            local unitLast = parseTypeUnit()
+            if unitLast then
+                last = unitLast
+                unitCount = unitCount + 1
+            else
+                pos = save
+                break
+            end
+        end
+        local outerOptional = false
+        if consumeSymbol('?') then
+            outerOptional = true
+            last = tokens[pos - 1]
+        end
+        return last, outerOptional, (unitCount > 1 or kind == 'function')
+    end
+
+    local last, outerOptional, compound = parseType()
+    if not last then return nil end
+    local typ = text:sub(tokens[1].start, last.finish)
+    return typ, outerOptional, compound
+end
+
+local function pl_declareFieldNameType(line)
+    local spec = line:match('^%-%-%-@field%s+(.+)$')
+    if not spec then return nil, nil end
+    local first, rest = spec:match('^([%w_]+)%s+(.+)$')
+    if first == 'public' or first == 'protected'
+        or first == 'private' or first == 'package' then
+        spec = rest
+    end
+    local name, optional, typText = spec:match('^([%w_]+)(%??)%s+(.+)$')
+    if not (name and typText) then return nil, nil end
+    local typ, isOptional, compound = pl_extractDocType(typText)
+    if not typ then
+        typ = typText:gsub('%s+$', '')
+        isOptional = typ:sub(-1) == '?'
+        compound = typ:find('|', 1, true) ~= nil
+            or typ:match('^fun%f[%W]') ~= nil
+            or typ:match('^async%s+fun%f[%W]') ~= nil
+    end
+    if optional == '?' and not isOptional then
+        if compound then
+            typ = '(' .. typ .. ')?'
+        else
+            typ = typ .. '?'
+        end
+    end
+    return name, typ
+end
+
 -- 从类体字段声明和 getter 返回值建立属性类型索引。
 local function pl_fieldTypes(declareFields, methods)
     local types = {}
     for _, line in ipairs(declareFields or {}) do
-        local spec = line:match('^%-%-%-@field%s+(.+)$')
-        local name, typ
-        if spec then
-            local first, rest = spec:match('^([%w_]+)%s+(.+)$')
-            if first == 'public' or first == 'protected'
-                or first == 'private' or first == 'package' then
-                name, typ = rest:match('^([%w_]+)%s+(.+)$')
-            else
-                name, typ = first, rest
-            end
-        end
+        local name, typ = pl_declareFieldNameType(line)
         if name and typ then
-            types[name] = typ:gsub('%s+$', '')
+            types[name] = typ
         end
     end
     for _, method in ipairs(methods or {}) do
@@ -1366,7 +2564,8 @@ end
 
 -- Derive class-dependent placement from the classification produced by
 -- parseMethods. This function must not reclassify the method.
-local function pl_methodInfo(method, classname)
+local function pl_methodInfo(method, classname, instanceType)
+    instanceType = instanceType or classname
     local kind = method.kind
     local first = getFirstParamName(method.params)
     local isClassOwner = kind == 'new'
@@ -1382,7 +2581,7 @@ local function pl_methodInfo(method, classname)
     elseif kind == 'class' then
         receiverType = classname .. '.class'
     else
-        receiverType = first and classname or nil
+        receiverType = first and instanceType or nil
     end
 
     return {
@@ -1396,7 +2595,7 @@ end
 
 -- An alias has two independent method identities: its exposed name decides
 -- the owner, while its target supplies the callable signature.
-local function pl_aliasMethodInfo(alias, target, classname)
+local function pl_aliasMethodInfo(alias, target, classname, instanceType)
     local name = alias.origin
     local first = target and getFirstParamName(target.params or '')
     local operatorName = PL_OP_FROM_META[name]
@@ -1415,7 +2614,7 @@ local function pl_aliasMethodInfo(alias, target, classname)
     local info = pl_methodInfo({
         kind = kind,
         params = target and target.params or '',
-    }, classname)
+    }, classname, instanceType)
     info.kind = kind
     info.operatorName = operatorName
     return info
@@ -1476,7 +2675,7 @@ end
 -- class.  Rewriting the original docs keeps the declaration honest and lets
 -- LuaLS's built-in `return-type-mismatch`, `missing-return` and
 -- `missing-return-value` diagnostics check the original constructor body.
-local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, method)
+local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method, classGenericSpecs)
     if not method then return end
 
     local fieldAbs = braceStart + method.sourceStart
@@ -1492,6 +2691,10 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
     end
     local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
 
+    local missingGenerics = pl_missingGenericSpecs(method.docs, classGenericSpecs)
+    local genericLine = #missingGenerics > 0
+        and ('---@generic ' .. pl_genericSpecListText(missingGenerics)) or nil
+
     local docLines = method.docLines or {}
     if #docLines > 0 then
         local receiverName = getFirstParamName(method.params) or 'self'
@@ -1506,23 +2709,27 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
                     replacement = '---'
                 else
                     hasReturnDoc = true
-                    replacement = '---@return ' .. className
+                    replacement = '---@return ' .. returnType
                 end
             elseif line:match('^%-%-%-@overload%s') then
                 replacement = pl_normalizeOverloadLine(
-                    line, receiverName, className .. '.class', className)
+                    line, receiverName, className .. '.class', returnType)
             elseif line:match('^%-%-%-@type%s') then
                 replacement = '---'
             end
             replacements[idx] = replacement or line
         end
         for idx, dl in ipairs(docLines) do
-            if replacements[idx] ~= dl.text then
+            local newText = replacements[idx]
+            if idx == 1 and genericLine then
+                newText = genericLine .. '\n' .. dl.indent .. newText
+            end
+            if newText ~= dl.text then
                 local abs = braceStart + dl.start
                 diffs[#diffs + 1] = {
                     start  = abs,
                     finish = braceStart + dl.finish,
-                    text   = dl.indent .. replacements[idx],
+                    text   = dl.indent .. newText,
                 }
             end
         end
@@ -1532,18 +2739,172 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, braceStart, metho
                 start  = fieldAbs,
                 finish = fieldAbs - 1,
                 text   = insertPrefix
-                    .. '---@return ' .. className .. '\n' .. fieldIndent,
+                    .. '---@return ' .. returnType .. '\n' .. fieldIndent,
             }
         end
     else
+        local genericPrefix = genericLine
+            and (genericLine .. '\n' .. fieldIndent) or ''
         diffs[#diffs + 1] = {
             start  = fieldAbs,
             finish = fieldAbs - 1,
             text   = insertPrefix
-                .. '---@return ' .. className .. '\n'
+                .. genericPrefix
+                .. '---@return ' .. returnType .. '\n'
                 .. fieldIndent,
         }
     end
+end
+
+pl_genericSpecs = function(lines)
+    local specs = {}
+    local seen = {}
+    local function add(name, bound)
+        if name and name ~= '' and not seen[name] then
+            seen[name] = true
+            specs[#specs + 1] = { name = name, bound = bound }
+        end
+    end
+    for _, line in ipairs(lines or {}) do
+        local rest = line:match('^%-%-%-@generic%s+(.+)$')
+        if rest then
+            local i = 1
+            local n = #rest
+            while i <= n do
+                while i <= n and rest:sub(i, i):match('[%s,]') do
+                    i = i + 1
+                end
+                if i > n then break end
+                local name = rest:match('^([%a_][%w_]*)', i)
+                if not name then break end
+                i = i + #name
+                while i <= n and rest:sub(i, i):match('%s') do
+                    i = i + 1
+                end
+                local bound
+                if rest:sub(i, i) == ':' then
+                    i = i + 1
+                    while i <= n and rest:sub(i, i):match('%s') do
+                        i = i + 1
+                    end
+                    local start = i
+                    local depth = 0
+                    local quote
+                    while i <= n do
+                        local ch = rest:sub(i, i)
+                        if quote then
+                            if ch == quote and rest:sub(i - 1, i - 1) ~= '\\' then
+                                quote = nil
+                            end
+                        elseif ch == '"' or ch == "'" then
+                            quote = ch
+                        elseif ch == '(' or ch == '[' or ch == '{' or ch == '<' then
+                            depth = depth + 1
+                        elseif ch == ')' or ch == ']' or ch == '}' or ch == '>' then
+                            if depth > 0 then depth = depth - 1 end
+                        elseif ch == ',' and depth == 0 then
+                            break
+                        end
+                        i = i + 1
+                    end
+                    bound = rest:sub(start, i - 1):gsub('^%s+', ''):gsub('%s+$', '')
+                    if bound == '' then bound = nil end
+                end
+                while i <= n do
+                    local ch = rest:sub(i, i)
+                    if ch == ',' then
+                        i = i + 1
+                        break
+                    end
+                    i = i + 1
+                end
+                add(name, bound)
+            end
+        end
+    end
+    return specs
+end
+
+pl_genericNames = function(lines)
+    local names = {}
+    for _, spec in ipairs(pl_genericSpecs(lines)) do
+        names[#names + 1] = spec.name
+    end
+    return names
+end
+
+-- 顶层没有独立类级声明时，从构造器文档中提取“实际被使用”的泛型符号作为
+-- 类泛型；构造器多出的未使用泛型（例如仅出现在 @generic 行里的临时符号）
+-- 仍保留为构造器方法级泛型。
+local function pl_resolveClassGenericSpecs(classGenerics, methods, declareFields)
+    local explicit = pl_genericSpecs(classGenerics)
+    if #explicit > 0 then return explicit end
+
+    local ctor = nil
+    for _, m in ipairs(methods) do
+        if m.kind == 'new' then ctor = m; break end
+    end
+    if not ctor then
+        for _, m in ipairs(methods) do
+            if m.kind == 'init' then ctor = m; break end
+        end
+    end
+    if not ctor then return {} end
+
+    local declared = pl_genericSpecs(ctor.docs)
+    if #declared == 0 then return {} end
+
+    local typeTexts = {}
+    for _, line in ipairs(ctor.docs or {}) do
+        if not line:match('^%-%-%-@generic%s') and not line:match('^%-%-%-@generic$') then
+            local typeText = pl_docLineTypeText(line)
+            if typeText then
+                typeTexts[#typeTexts + 1] = typeText
+            end
+        end
+    end
+    for _, df in ipairs(declareFields or {}) do
+        local _, fieldType = pl_declareFieldNameType(df)
+        if fieldType then
+            typeTexts[#typeTexts + 1] = fieldType
+        end
+    end
+
+    local used = {}
+    local usedCount = 0
+    for _, spec in ipairs(declared) do
+        for _, typeText in ipairs(typeTexts) do
+            if pl_textReferencesName(typeText, spec.name) then
+                used[spec.name] = true
+                usedCount = usedCount + 1
+                break
+            end
+        end
+    end
+    if usedCount == 0 then return declared end
+    -- 约束中引用的其他类泛型（例如 V: K）必须一并保留。
+    local changed = true
+    while changed do
+        changed = false
+        for _, spec in ipairs(declared) do
+            if used[spec.name] and spec.bound then
+                for _, dep in ipairs(declared) do
+                    if not used[dep.name]
+                        and pl_textReferencesName(spec.bound, dep.name) then
+                        used[dep.name] = true
+                        changed = true
+                    end
+                end
+            end
+        end
+    end
+    local result = {}
+    for _, spec in ipairs(declared) do
+        if used[spec.name] then
+            result[#result + 1] = spec
+        end
+    end
+    return result
 end
 
 ---@class diff
@@ -1645,7 +3006,49 @@ function OnSetText(uri, text)
                         text = className .. ' = ',
                     }
                 end
-                local methods, fields, declareFields, aliases, declaredProperties = parseMethods(body, aliasNames)
+                local methods, fields, declareFields, aliases, declaredProperties, classGenerics = parseMethods(body, aliasNames)
+                local classGenericSpecs = pl_resolveClassGenericSpecs(classGenerics, methods, declareFields)
+                local classGenericNames = {}
+                for _, spec in ipairs(classGenericSpecs) do
+                    classGenericNames[#classGenericNames + 1] = spec.name
+                end
+                local instanceType = className
+                if #classGenericNames > 0 then
+                    instanceType = className .. '<'
+                        .. table.concat(classGenericNames, ', ') .. '>'
+                end
+                local genericReturnType = instanceType
+                local newMethod = nil
+                local initMethod = nil
+                for _, m in ipairs(methods) do
+                    if m.kind == 'new' then newMethod = m end
+                    if m.kind == 'init' then initMethod = m end
+                end
+                local newSource = newMethod or initMethod
+                local inheritedNewSource = false
+                if not newSource and parentName then
+                    local parentMeta = __sc_classmeta[uri][parentName]
+                    if parentMeta then
+                        newSource = parentMeta.newSource
+                        inheritedNewSource = newSource ~= nil
+                    end
+                end
+                local constructorGenericNames = {}
+                local seenConstructorGeneric = {}
+                local function addConstructorGeneric(name)
+                    if name and name ~= '' and not seenConstructorGeneric[name] then
+                        seenConstructorGeneric[name] = true
+                        constructorGenericNames[#constructorGenericNames + 1] = name
+                    end
+                end
+                for _, name in ipairs(classGenericNames) do
+                    addConstructorGeneric(name)
+                end
+                if newSource then
+                    for _, name in ipairs(pl_genericNames(newSource.docs)) do
+                        addConstructorGeneric(name)
+                    end
+                end
                 local methodMeta = {}
                 local propertyMeta = {}
                 for propertyName in pairs(declaredProperties) do
@@ -1667,7 +3070,7 @@ function OnSetText(uri, text)
                 local aliasInfoMeta = {}
                 for _, aliasEntry in ipairs(aliases) do
                     aliasInfoMeta[aliasEntry.origin] = pl_aliasMethodInfo(
-                        aliasEntry, methodMeta[aliasEntry.target], className)
+                        aliasEntry, methodMeta[aliasEntry.target], className, instanceType)
                 end
                 __sc_classmeta[uri][className] = {
                     methods = methodMeta,
@@ -1678,8 +3081,20 @@ function OnSetText(uri, text)
                     implements = implementsList or {},
                     aliases = aliases,
                     aliasInfo = aliasInfoMeta,
+                    genericNames = classGenericNames,
+                    genericSpecs = classGenericSpecs,
+                    genericInstanceType = instanceType,
                 }
                 local classmeta = __sc_classmeta[uri][className]
+                classmeta.newSource = newSource
+                if #classGenericNames > 0 then
+                    for _, m in ipairs(methods) do
+                        if m.kind ~= 'static' and m.kind ~= 'class' and m.kind ~= 'new' then
+                            pl_rewriteMethodSourceGenerics(
+                                diffs, text, braceStart, m, classGenericSpecs)
+                        end
+                    end
+                end
                 local parent = parentName or 'object'
                 local out = {}
 
@@ -1745,7 +3160,11 @@ function OnSetText(uri, text)
                 out[#out + 1] = '---@operator call:' .. className
                 out[#out + 1] = 'local ' .. className .. ' = {}'
                 -- 实例：X 继承父类实例 parent
-                local classLine = '---@class ' .. className .. ' : ' .. parent
+                local classLine = '---@class ' .. className
+                if #classGenericNames > 0 then
+                    classLine = classLine .. '<' .. table.concat(classGenericNames, ', ') .. '>'
+                end
+                classLine = classLine .. ' : ' .. parent
                 if implementsList and #implementsList > 0 then
                     classLine = classLine .. ', ' .. table.concat(implementsList, ', ')
                 end
@@ -1753,8 +3172,26 @@ function OnSetText(uri, text)
                 out[#out + 1] = classLine
                 out[#out + 1] = '---@field private __class ' .. className .. '.class'
                 -- 表表层手写的 ---@field 透传到 ---@class 下的连续注释行，声明未在 __init 赋值的字段
+                local explicitFieldNames = {}
                 for _, df in ipairs(declareFields) do
                     out[#out + 1] = df
+                    local fieldName = pl_declareFieldNameType(df)
+                    if fieldName then
+                        explicitFieldNames[fieldName] = true
+                    end
+                end
+                -- 声明过的 property 也需要成为类字段，才能让泛型类的属性类型随实例类型绑定。
+                for propertyName, property in pairs(classmeta.properties) do
+                    if property.declared and property.getter and not explicitFieldNames[propertyName] then
+                        local propertyType = classmeta.fieldTypes[propertyName]
+                        if not propertyType then
+                            propertyType = pl_inferMethodReturnType(
+                                property.getter, classmeta, instanceType, __sc_classmeta[uri])
+                        end
+                        if propertyType then
+                            out[#out + 1] = '---@field ' .. propertyName .. ' ' .. propertyType
+                        end
+                    end
                 end
                 -- 元方法 → @operator 标注（元方法带 @return 才生成；参数全标注则附操作数类型）
                 for _, m in ipairs(methods) do
@@ -1807,56 +3244,40 @@ function OnSetText(uri, text)
                     end
                 end
 
-                local newMethod = nil
-                local initMethod = nil
-                for _, m in ipairs(methods) do
-                    if m.kind == 'new' then newMethod = m end
-                    if m.kind == 'init' then initMethod = m end
-                end
-
-                local newSource = newMethod or initMethod
-                local inheritedNewSource = false
-                if not newSource and parentName then
-                    local parentMeta = __sc_classmeta[uri][parentName]
-                    if parentMeta then
-                        newSource = parentMeta.newSource
-                        inheritedNewSource = newSource ~= nil
-                    end
-                end
-                classmeta.newSource = newSource
-
                 if newMethod then
-                    pl_rewriteNewSourceDocs(diffs, text, className, braceStart, newMethod)
+                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod, classGenericSpecs)
                     local paramStr = stripFirstParam(newMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        newMethod, className .. '.class', true, className)) do
+                        newMethod, className .. '.class', true, genericReturnType, classGenericSpecs)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(newMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, newMethod, className .. '.class')
+                        className, newMethod, className .. '.class',
+                        genericReturnType, constructorGenericNames)
                 elseif initMethod then
                     local paramStr = stripFirstParam(initMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        initMethod, className .. '.class', true, className)) do
+                        initMethod, className .. '.class', true, genericReturnType, classGenericSpecs)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(initMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
                         out[#out + 1] = docLine
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, initMethod, className .. '.class')
+                        className, initMethod, className .. '.class',
+                        genericReturnType, constructorGenericNames)
                 else
                     local paramStr = newSource and stripFirstParam(newSource.params) or ''
                     if inheritedNewSource and newSource then
                         local sourceDocs = pl_methodDocs(
-                            newSource, className .. '.class', true, className)
+                            newSource, className .. '.class', true, genericReturnType, classGenericSpecs)
                         local sourceParams = newSource.params or ''
                         local sourceInferred = newSource.inferred or {}
                         for _, docLine in ipairs(sourceDocs) do
@@ -1868,11 +3289,14 @@ function OnSetText(uri, text)
                                 out[#out + 1] = ('---@param %s %s'):format(name, typ)
                             end
                         end
+                    elseif #classGenericNames > 0 then
+                        out[#out + 1] = '---@generic ' .. pl_genericSpecListText(classGenericSpecs)
                     end
-                    out[#out + 1] = '---@return ' .. className
+                    out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
                     out[#out + 1] = pl_constructorAlias(
-                        className, newSource, className .. '.class')
+                        className, newSource, className .. '.class',
+                        genericReturnType, constructorGenericNames)
                 end
 
                 -- object:getClass() returns the concrete class object at runtime.
@@ -1897,18 +3321,26 @@ function OnSetText(uri, text)
                 for propertyName, property in pairs(classmeta.properties) do
                     if property.declared then
                         local getter = property.getter
-                        local info = getter and pl_methodInfo(getter, className)
-                        local receiverType = info and info.receiverType or className
+                        local info = getter and pl_methodInfo(getter, className, instanceType)
+                        local receiverType = info and info.receiverType or instanceType
                         local params = getter and getter.params or 'self'
                         if params:match('^%s*$') then
                             params = '_self'
                         end
-                        local hasSelf = params:match('^%s*self%s*[,)]') ~= nil
+                        local hasSelf = params:match('^%s*self%s*$') ~= nil
+                            or params:match('^%s*self%s*[,)]') ~= nil
                         out[#out + 1] = className .. '.__proto.' .. propertyName .. ' = ('
+                        if #classGenericNames > 0 then
+                            out[#out + 1] = '    ---@generic ' .. pl_genericSpecListText(classGenericSpecs)
+                        end
                         if hasSelf then
                             out[#out + 1] = '    ---@param self ' .. receiverType
                         end
                         local propertyType = getter and classmeta.fieldTypes[propertyName]
+                        if not propertyType and getter then
+                            propertyType = pl_inferMethodReturnType(
+                                getter, classmeta, instanceType, __sc_classmeta[uri])
+                        end
                         if propertyType then
                             -- 手写 ---@field 或 getter/setter 推导出的字段类型优先。
                             out[#out + 1] = '    ---@return ' .. propertyType
@@ -1933,13 +3365,17 @@ function OnSetText(uri, text)
                 end
 
                 for _, m in ipairs(methods) do
-                    local info = pl_methodInfo(m, className)
+                    local info = pl_methodInfo(m, className, instanceType)
                     if m.kind == 'new' then
                     elseif m.isProperty then
                     else
                         local receiverType = info.receiverType
+                        local methodClassGenerics = nil
+                        if m.kind == 'instance' or m.kind == 'meta' or m.kind == 'init' then
+                            methodClassGenerics = classGenericSpecs
+                        end
                         for _, docLine in ipairs(pl_methodDocs(
-                            m, info.receiverType)) do
+                            m, info.receiverType, nil, nil, methodClassGenerics)) do
                             out[#out + 1] = docLine
                         end
                         for _, docLine in ipairs(pl_inferredParamDocs(m, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -1949,6 +3385,13 @@ function OnSetText(uri, text)
                         if receiverType and info.receiverName and not info.usesColon
                         and not pl_hasParamDoc(m.docs, info.receiverName) then
                             out[#out + 1] = '---@param ' .. info.receiverName .. ' ' .. receiverType
+                        end
+                        if methodClassGenerics and #methodClassGenerics > 0 then
+                            local inferredReturn = pl_inferMethodReturnType(
+                                m, classmeta, instanceType, __sc_classmeta[uri])
+                            if inferredReturn then
+                                out[#out + 1] = '---@return ' .. inferredReturn
+                            end
                         end
                         if info.usesColon then
                             local cleanParams = stripFirstParam(m.params)
@@ -1977,9 +3420,9 @@ function OnSetText(uri, text)
                 end
                 for _, a in ipairs(aliases) do
                     local targetMethod = methodByName[a.target]
-                    local originInfo = pl_aliasMethodInfo(a, targetMethod, className)
+                    local originInfo = pl_aliasMethodInfo(a, targetMethod, className, instanceType)
                     local targetInfo = targetMethod
-                        and pl_methodInfo(targetMethod, className)
+                        and pl_methodInfo(targetMethod, className, instanceType)
                     local originOwner = originInfo.target
                     local targetOwner = targetInfo and targetInfo.target or originOwner
                     local fieldFinish = tonumber(a.fieldFinish)
@@ -2064,7 +3507,7 @@ function OnSetText(uri, text)
                         end
                         local isClassMethod = m.kind == 'class' or m.kind == 'new'
                         local clsType = className .. '.class'
-                        local selfType = isClassMethod and clsType or className
+                        local selfType = isClassMethod and clsType or instanceType
                         local baseType = parentName or 'object'
                         local returnType
                         if isClassMethod then
@@ -2123,19 +3566,26 @@ end
 -- markVirtual 标记保证不污染高亮。
 -- 注：parser.luadoc / parser.guide 是 LuaLS 内部模块，用 pcall + ok_ 兜底，缺省时静默降级。
 
----构造一个虚拟的短注释节点
+---构造虚拟短注释、绑定到指定源节点，并可选加入绑定组
+---@param ast table
+---@param src table 目标源节点
 ---@param t string   注释标签，如 "param"
 ---@param value string 注释内容
 ---@param pos integer
----@return table
-local function pl_buildComment(t, value, pos)
-    return {
+---@param group? table 成功绑定后的文档组
+---@return table?
+local function pl_addDoc(ast, src, t, value, pos, group)
+    local doc = luadoc.buildAndBindDoc(ast, src, {
         type    = 'comment.short',
         start   = pos,
         finish  = pos,
         text    = '-@' .. t .. ' ' .. value,
         virtual = true,
-    }
+    }, group)
+    if doc and group then
+        group[#group + 1] = doc
+    end
+    return doc
 end
 
 -- LuaLS treats `---@param self Class` as a type reference only.  Bind a
@@ -2145,11 +3595,7 @@ local function pl_bindClassToParam(ast, param, classname)
     if not param or not classname then
         return
     end
-    local doc = luadoc.buildAndBindDoc(
-        ast,
-        param,
-        pl_buildComment('class', classname, param.start - 1)
-    )
+    local doc = pl_addDoc(ast, param, 'class', classname, param.start - 1)
     if not doc then
         return
     end
@@ -2183,11 +3629,7 @@ local function pl_bindCreatedInstance(ast, source, classname)
     or guide.getKeyName(callee) ~= 'new' then
         return
     end
-    luadoc.buildAndBindDoc(
-        ast,
-        source,
-        pl_buildComment('class', classname, source.start - 1)
-    )
+    pl_addDoc(ast, source, 'class', classname, source.start - 1)
 end
 
 ---沿 callee 链向上解析 class 调用，取回类名（即 `class "Name"` 中的 Name）
@@ -2248,18 +3690,43 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                 end
             end
             if method then
-                local methodInfo = pl_methodInfo(method, classname)
+                local hasClassGenerics = classmeta and classmeta.genericNames and #classmeta.genericNames > 0
+                local instanceType = classname
+                if hasClassGenerics then
+                    instanceType = classname .. '<' .. table.concat(classmeta.genericNames, ', ') .. '>'
+                end
+                local docGroup
+                if hasClassGenerics and method.kind ~= 'static' and method.kind ~= 'class' then
+                    docGroup = {}
+                    pl_addDoc(ast, value, 'generic',
+                        pl_genericSpecListText(classmeta.genericSpecs),
+                        value.start - 1, docGroup)
+                end
+                local methodInfo = pl_methodInfo(method, classname, instanceType)
                 local receiverType = methodInfo.receiverType
-                if receiverType then
-                    local receiverName = getFirstParamName(method.params)
-                    for j = 1, #value.args do
-                        local p = value.args[j]
-                        if guide.getKeyName(p) == receiverName then
-                            luadoc.buildAndBindDoc(
-                                ast, value,
-                                pl_buildComment('param', ('%s %s'):format(receiverName, receiverType), p.start - 1))
-                            pl_bindClassToParam(ast, p, receiverType)
-                            break
+                local receiverName = receiverType and getFirstParamName(method.params) or nil
+                local inferred
+                if classmeta.fieldTypes then
+                    inferred = pl_inferredParamTypes(
+                        method,
+                        classmeta.fieldTypes,
+                        classmeta,
+                        __sc_classmeta[uri]
+                    )
+                end
+                for j = 1, #value.args do
+                    local p = value.args[j]
+                    local key = guide.getKeyName(p)
+                    if receiverType and key == receiverName then
+                        pl_addDoc(ast, value, 'param',
+                            ('%s %s'):format(receiverName, receiverType), p.start - 1, docGroup)
+                        pl_bindClassToParam(ast, p, receiverType)
+                    end
+                    if inferred then
+                        local typ = key and inferred[key]
+                        if typ then
+                            pl_addDoc(ast, value, 'param',
+                                ('%s %s'):format(key, typ), p.start - 1, docGroup)
                         end
                     end
                 end
@@ -2276,24 +3743,6 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                             pl_bindCreatedInstance(ast, source, classname)
                         end
                     end)
-                end
-                if classmeta.fieldTypes then
-                    local inferred = pl_inferredParamTypes(
-                        method,
-                        classmeta.fieldTypes,
-                        classmeta,
-                        __sc_classmeta[uri]
-                    )
-                    for j = 1, #value.args do
-                        local p = value.args[j]
-                        local key = guide.getKeyName(p)
-                        local typ = key and inferred[key]
-                        if typ then
-                            luadoc.buildAndBindDoc(
-                                ast, value,
-                                pl_buildComment('param', ('%s %s'):format(key, typ), p.start - 1))
-                        end
-                    end
                 end
             end
         end

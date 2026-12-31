@@ -30,3 +30,30 @@ print(o.count + 1)
 -- 如果字段类型已知，可以推导出赋给该字段的参数类型
 -- expect: 6:undefined-field
 -- expect: 17:undefined-field
+
+class "OptionalUnionFieldInfer_7c8a" {
+    ---@field item? string | number # optional union description
+    set = function(self, value)
+        self.item = value
+    end;
+}
+
+local optionalUnionInfer = OptionalUnionFieldInfer_7c8a:new()
+optionalUnionInfer:set("x")
+optionalUnionInfer:set(1)
+optionalUnionInfer:set(nil)
+optionalUnionInfer:set(true) -- expect: 45:param-type-mismatch
+
+class "OptionalFunctionFieldInfer_7c8a" {
+    ---@field callback? fun(): string # optional function description
+    set = function(self, callback)
+        self.callback = callback
+    end;
+}
+
+local optionalFunctionInfer = OptionalFunctionFieldInfer_7c8a:new()
+optionalFunctionInfer:set(nil)
+optionalFunctionInfer:set(function() return "x" end)
+optionalFunctionInfer:set("not a function") -- expect: 57:param-type-mismatch
+
+print(optionalUnionInfer, optionalFunctionInfer)

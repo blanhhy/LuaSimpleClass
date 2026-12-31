@@ -43,3 +43,19 @@ class "ManualProperty_7c8a" {
 local manual = ManualProperty_7c8a:new()
 local upper = manual.value:upper()
 print(number, missing, upper)
+
+class "OptionalDeclaredProperty_7c8a" {
+    ---@field value? string
+    property.value;
+    ['get.value'] = function(self)
+        return self.value
+    end;
+}
+
+local optionalDeclared = OptionalDeclaredProperty_7c8a:new()
+local optionalValue = optionalDeclared.value
+---@param x string
+local function wantString(x) end
+wantString(optionalValue) -- expect: 59:param-type-mismatch
+local optionalUpper = optionalValue and optionalValue:upper()
+print(optionalUpper)
