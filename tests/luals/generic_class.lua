@@ -262,3 +262,39 @@ wantStr(echoValue) -- expect: 261:param-type-mismatch
 local label = inferReturn:label()
 wantStr(label)
 wantInt(label) -- expect: 264:param-type-mismatch
+
+-- Constructor overload aliases preserve their own generics and return types.
+class "GenericOverload_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@generic T
+    ---@param value T
+    ---@overload fun<U>(value: U): GenericOverload_gen<U>
+    __init = function(self, value)
+        self.value = value
+    end;
+}
+
+---@type GenericOverload_gen.constructor
+local makeOverload
+local overloadStr = makeOverload("hi")
+wantStr(overloadStr.value)
+wantInt(overloadStr.value) -- expect: 283:param-type-mismatch
+
+---@class GenericBoundBase_gen
+
+-- Generic bounds are kept on generated @generic declarations.
+class "GenericBound_gen" {
+    ---@generic T: GenericBoundBase_gen
+    ---@field value T
+
+    ---@param value T
+    take = function(self, value)
+        return value
+    end;
+}
+
+---@type GenericBound_gen<GenericBoundBase_gen>
+local bounded
+bounded:take(bounded.value)

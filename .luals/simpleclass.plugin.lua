@@ -898,13 +898,45 @@ end
 local function pl_overloadParts(line)
     local funStart = line:find('fun', 1, true)
     if not funStart then return nil end
-    local open = line:find('(', funStart + 3, true)
-    if not open then return nil end
+    local n = #line
+    local pos = funStart + 3
+    while pos <= n and line:sub(pos, pos):match('%s') do
+        pos = pos + 1
+    end
+    local generics
+    if line:sub(pos, pos) == '<' then
+        local depth = 0
+        local start = pos + 1
+        local i = pos
+        while i <= n do
+            local c = line:sub(i, i)
+            if c == '<' then
+                depth = depth + 1
+            elseif c == '>' then
+                depth = depth - 1
+                if depth == 0 then
+                    generics = line:sub(start, i - 1)
+                    pos = i + 1
+                    break
+                end
+            end
+            i = i + 1
+        end
+        if not generics then return nil end
+        while pos <= n and line:sub(pos, pos):match('%s') do
+            pos = pos + 1
+        end
+    end
+    if line:sub(pos, pos) ~= '(' then
+        pos = line:find('(', pos, true)
+        if not pos then return nil end
+    end
+    local open = pos
     local close = findMatchingParen(line, open)
     if not close then return nil end
     local params = line:sub(open + 1, close - 1)
     local ret = line:sub(close + 1):match('^%s*:%s*(.-)%s*$')
-    return params, ret
+    return params, ret, generics, open
 end
 
 local function pl_splitFirstOverloadParam(params)
@@ -932,8 +964,8 @@ end
 -- Add or normalize the receiver in a user-written @overload signature.
 local function pl_normalizeOverloadLine(line, receiverName, receiverType, overloadReturnType)
     if not receiverType then return line end
-    local params, ret = pl_overloadParts(line)
-    if not params then return line end
+    local params, ret, _, open = pl_overloadParts(line)
+    if not params or not open then return line end
 
     local first, rest = pl_splitFirstOverloadParam(params)
     local firstName = first:match('^%s*([%w_]+)')
@@ -945,33 +977,46 @@ local function pl_normalizeOverloadLine(line, receiverName, receiverType, overlo
     end
     local normalized = first
     if rest ~= '' then normalized = normalized .. ', ' .. rest end
-    local funStart = line:find('fun', 1, true)
-    if not funStart then return line end
-    local open = line:find('(', funStart + 3, true)
-    if not open then return line end
-    local close = findMatchingParen(line, open)
-    if not close then return line end
     local prefix = line:sub(1, open)
     ret = overloadReturnType or ret
     return prefix .. normalized .. ')' .. (ret and ': ' .. ret or '')
 end
 
-local pl_genericNames
-local function pl_missingGenericNames(docs, classGenericNames)
-    if not classGenericNames or #classGenericNames == 0 then
+local pl_genericSpecs, pl_genericNames
+
+local function pl_genericSpecText(spec)
+    return spec.bound and (spec.name .. ': ' .. spec.bound) or spec.name
+end
+
+local function pl_genericSpecListText(specs)
+    local parts = {}
+    for _, spec in ipairs(specs or {}) do
+        parts[#parts + 1] = pl_genericSpecText(spec)
+    end
+    return table.concat(parts, ', ')
+end
+
+local function pl_missingGenericSpecs(docs, classGenericSpecs)
+    if not classGenericSpecs or #classGenericSpecs == 0 then
         return {}
     end
     local declared = {}
-    for _, name in ipairs(pl_genericNames(docs or {})) do
-        declared[name] = true
+    for _, spec in ipairs(pl_genericSpecs(docs or {})) do
+        declared[spec.name] = true
     end
     local missing = {}
-    for _, name in ipairs(classGenericNames) do
-        if not declared[name] then
-            missing[#missing + 1] = name
+    for _, spec in ipairs(classGenericSpecs) do
+        if not declared[spec.name] then
+            missing[#missing + 1] = spec
         end
     end
     return missing
+end
+
+local function pl_textReferencesName(text, name)
+    if not text or not name or name == '' then return false end
+    local escaped = name:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1')
+    return text:find('%f[%w_]' .. escaped .. '%f[^%w_]') ~= nil
 end
 
 local function pl_docLineTypeText(line)
@@ -988,27 +1033,25 @@ local function pl_docLineTypeText(line)
     return rest
 end
 
-local function pl_missingReferencedGenerics(docs, classGenericNames)
-    local missing = pl_missingGenericNames(docs, classGenericNames)
+local function pl_missingReferencedGenerics(docs, classGenericSpecs)
+    local missing = pl_missingGenericSpecs(docs, classGenericSpecs)
     if #missing == 0 then return missing end
     local used = {}
     for _, line in ipairs(docs or {}) do
         local typeText = pl_docLineTypeText(line)
         if typeText then
-            for _, name in ipairs(missing) do
-                if not used[name] then
-                    local escaped = name:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1')
-                    if typeText:find('%f[%w_]' .. escaped .. '%f[^%w_]') then
-                        used[name] = true
-                    end
+            for _, spec in ipairs(missing) do
+                if not used[spec.name]
+                    and pl_textReferencesName(typeText, spec.name) then
+                    used[spec.name] = true
                 end
             end
         end
     end
     local result = {}
-    for _, name in ipairs(missing) do
-        if used[name] then
-            result[#result + 1] = name
+    for _, spec in ipairs(missing) do
+        if used[spec.name] then
+            result[#result + 1] = spec
         end
     end
     return result
@@ -1017,10 +1060,10 @@ end
 -- Add class-level generics to source method docs only when those docs actually
 -- reference the generic without declaring it. Otherwise a virtual AST doc
 -- binds inferred params/self without changing the user's source text.
-local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericNames)
-    local missingGenerics = pl_missingReferencedGenerics(method.docs, classGenericNames)
+local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericSpecs)
+    local missingGenerics = pl_missingReferencedGenerics(method.docs, classGenericSpecs)
     if #missingGenerics == 0 then return end
-    local genericLine = '---@generic ' .. table.concat(missingGenerics, ', ')
+    local genericLine = '---@generic ' .. pl_genericSpecListText(missingGenerics)
 
     local docLines = method.docLines or {}
     if #docLines > 0 then
@@ -1053,7 +1096,7 @@ local function pl_rewriteMethodSourceGenerics(diffs, text, braceStart, method, c
     }
 end
 
-local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType, classGenericNames)
+local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnType, classGenericSpecs)
     local docs = {}
     local receiverName = getFirstParamName(method.params) or 'self'
     for _, line in ipairs(method.docs or {}) do
@@ -1067,9 +1110,9 @@ local function pl_methodDocs(method, receiverType, skipReturn, overloadReturnTyp
             docs[#docs + 1] = line
         end
     end
-    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    local missingGenerics = pl_missingGenericSpecs(method.docs, classGenericSpecs)
     if #missingGenerics > 0 then
-        table.insert(docs, 1, '---@generic ' .. table.concat(missingGenerics, ', '))
+        table.insert(docs, 1, '---@generic ' .. pl_genericSpecListText(missingGenerics))
     end
     return docs
 end
@@ -1119,15 +1162,42 @@ local function pl_constructorAlias(className, method, receiverType, returnType, 
         if line:match('^%-%-%-@overload%s') then
             local normalized = pl_normalizeOverloadLine(
                 line, receiverName, receiverType or className .. '.class')
-            local overloadParams = pl_overloadParts(normalized)
+            local overloadParams, overloadRet, overloadGenericText =
+                pl_overloadParts(normalized)
             if overloadParams then
                 local first, rest = pl_splitFirstOverloadParam(overloadParams)
                 local firstName = first:match('^%s*([%w_]+)')
                 if firstName == 'self' or firstName == 'cls' then
                     overloadParams = rest
                 end
-                overloads[#overloads + 1] = '---| fun' .. funGeneric .. '('
-                    .. overloadParams .. '): ' .. returnType
+                local resolvedRet = overloadRet or returnType
+                local overloadGenerics = {}
+                local seenOverloadGeneric = {}
+                local function addOverloadGeneric(name)
+                    if name and name ~= '' and not seenOverloadGeneric[name] then
+                        seenOverloadGeneric[name] = true
+                        overloadGenerics[#overloadGenerics + 1] = name
+                    end
+                end
+                local ownGenerics = {}
+                if overloadGenericText and overloadGenericText ~= '' then
+                    ownGenerics = pl_genericNames({
+                        '---@generic ' .. overloadGenericText,
+                    })
+                end
+                local typeText = overloadParams .. ' ' .. resolvedRet
+                for _, name in ipairs(genericNames or {}) do
+                    if pl_textReferencesName(typeText, name) then
+                        addOverloadGeneric(name)
+                    end
+                end
+                for _, name in ipairs(ownGenerics) do
+                    addOverloadGeneric(name)
+                end
+                local overloadFunGeneric = #overloadGenerics > 0
+                    and ('<' .. table.concat(overloadGenerics, ', ') .. '>') or ''
+                overloads[#overloads + 1] = '---| fun' .. overloadFunGeneric .. '('
+                    .. overloadParams .. '): ' .. resolvedRet
             end
         end
     end
@@ -1933,7 +2003,7 @@ end
 -- class.  Rewriting the original docs keeps the declaration honest and lets
 -- LuaLS's built-in `return-type-mismatch`, `missing-return` and
 -- `missing-return-value` diagnostics check the original constructor body.
-local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method, classGenericNames)
+local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method, classGenericSpecs)
     if not method then return end
 
     local fieldAbs = braceStart + method.sourceStart
@@ -1949,9 +2019,9 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, brace
     end
     local insertPrefix = fieldOnOwnLine and '' or ('\n' .. fieldIndent)
 
-    local missingGenerics = pl_missingGenericNames(method.docs, classGenericNames)
+    local missingGenerics = pl_missingGenericSpecs(method.docs, classGenericSpecs)
     local genericLine = #missingGenerics > 0
-        and ('---@generic ' .. table.concat(missingGenerics, ', ')) or nil
+        and ('---@generic ' .. pl_genericSpecListText(missingGenerics)) or nil
 
     local docLines = method.docLines or {}
     if #docLines > 0 then
@@ -2014,13 +2084,13 @@ local function pl_rewriteNewSourceDocs(diffs, text, className, returnType, brace
     end
 end
 
-pl_genericNames = function(lines)
-    local names = {}
+pl_genericSpecs = function(lines)
+    local specs = {}
     local seen = {}
-    local function add(name)
+    local function add(name, bound)
         if name and name ~= '' and not seen[name] then
             seen[name] = true
-            names[#names + 1] = name
+            specs[#specs + 1] = { name = name, bound = bound }
         end
     end
     for _, line in ipairs(lines or {}) do
@@ -2035,23 +2105,58 @@ pl_genericNames = function(lines)
                 if i > n then break end
                 local name = rest:match('^([%a_][%w_]*)', i)
                 if not name then break end
-                add(name)
                 i = i + #name
-                local depth = 0
+                while i <= n and rest:sub(i, i):match('%s') do
+                    i = i + 1
+                end
+                local bound
+                if rest:sub(i, i) == ':' then
+                    i = i + 1
+                    while i <= n and rest:sub(i, i):match('%s') do
+                        i = i + 1
+                    end
+                    local start = i
+                    local depth = 0
+                    local quote
+                    while i <= n do
+                        local ch = rest:sub(i, i)
+                        if quote then
+                            if ch == quote and rest:sub(i - 1, i - 1) ~= '\\' then
+                                quote = nil
+                            end
+                        elseif ch == '"' or ch == "'" then
+                            quote = ch
+                        elseif ch == '(' or ch == '[' or ch == '{' or ch == '<' then
+                            depth = depth + 1
+                        elseif ch == ')' or ch == ']' or ch == '}' or ch == '>' then
+                            if depth > 0 then depth = depth - 1 end
+                        elseif ch == ',' and depth == 0 then
+                            break
+                        end
+                        i = i + 1
+                    end
+                    bound = rest:sub(start, i - 1):gsub('^%s+', ''):gsub('%s+$', '')
+                    if bound == '' then bound = nil end
+                end
                 while i <= n do
                     local ch = rest:sub(i, i)
-                    if ch == '(' or ch == '[' or ch == '{' or ch == '<' then
-                        depth = depth + 1
-                    elseif ch == ')' or ch == ']' or ch == '}' or ch == '>' then
-                        if depth > 0 then depth = depth - 1 end
-                    elseif ch == ',' and depth == 0 then
+                    if ch == ',' then
                         i = i + 1
                         break
                     end
                     i = i + 1
                 end
+                add(name, bound)
             end
         end
+    end
+    return specs
+end
+
+pl_genericNames = function(lines)
+    local names = {}
+    for _, spec in ipairs(pl_genericSpecs(lines)) do
+        names[#names + 1] = spec.name
     end
     return names
 end
@@ -2059,8 +2164,8 @@ end
 -- 顶层没有独立类级声明时，从构造器文档中提取“实际被使用”的泛型符号作为
 -- 类泛型；构造器多出的未使用泛型（例如仅出现在 @generic 行里的临时符号）
 -- 仍保留为构造器方法级泛型。
-local function pl_resolveClassGenerics(classGenerics, methods, declareFields)
-    local explicit = pl_genericNames(classGenerics)
+local function pl_resolveClassGenericSpecs(classGenerics, methods, declareFields)
+    local explicit = pl_genericSpecs(classGenerics)
     if #explicit > 0 then return explicit end
 
     local ctor = nil
@@ -2074,7 +2179,7 @@ local function pl_resolveClassGenerics(classGenerics, methods, declareFields)
     end
     if not ctor then return {} end
 
-    local declared = pl_genericNames(ctor.docs)
+    local declared = pl_genericSpecs(ctor.docs)
     if #declared == 0 then return {} end
 
     local typeLines = {}
@@ -2089,11 +2194,11 @@ local function pl_resolveClassGenerics(classGenerics, methods, declareFields)
 
     local used = {}
     local usedCount = 0
-    for _, name in ipairs(declared) do
+    for _, spec in ipairs(declared) do
         local found = false
         for _, line in ipairs(typeLines) do
             for word in line:gmatch('[%a_][%w_]*') do
-                if word == name then
+                if word == spec.name then
                     found = true
                     break
                 end
@@ -2101,7 +2206,7 @@ local function pl_resolveClassGenerics(classGenerics, methods, declareFields)
             if found then break end
         end
         if found then
-            used[#used + 1] = name
+            used[#used + 1] = spec
             usedCount = usedCount + 1
         end
     end
@@ -2209,7 +2314,11 @@ function OnSetText(uri, text)
                     }
                 end
                 local methods, fields, declareFields, aliases, declaredProperties, classGenerics = parseMethods(body, aliasNames)
-                local classGenericNames = pl_resolveClassGenerics(classGenerics, methods, declareFields)
+                local classGenericSpecs = pl_resolveClassGenericSpecs(classGenerics, methods, declareFields)
+                local classGenericNames = {}
+                for _, spec in ipairs(classGenericSpecs) do
+                    classGenericNames[#classGenericNames + 1] = spec.name
+                end
                 local instanceType = className
                 if #classGenericNames > 0 then
                     instanceType = className .. '<'
@@ -2280,6 +2389,7 @@ function OnSetText(uri, text)
                     aliases = aliases,
                     aliasInfo = aliasInfoMeta,
                     genericNames = classGenericNames,
+                    genericSpecs = classGenericSpecs,
                     genericInstanceType = instanceType,
                 }
                 local classmeta = __sc_classmeta[uri][className]
@@ -2288,7 +2398,7 @@ function OnSetText(uri, text)
                     for _, m in ipairs(methods) do
                         if m.kind ~= 'static' and m.kind ~= 'class' and m.kind ~= 'new' then
                             pl_rewriteMethodSourceGenerics(
-                                diffs, text, braceStart, m, classGenericNames)
+                                diffs, text, braceStart, m, classGenericSpecs)
                         end
                     end
                 end
@@ -2424,10 +2534,10 @@ function OnSetText(uri, text)
                 end
 
                 if newMethod then
-                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod, classGenericNames)
+                    pl_rewriteNewSourceDocs(diffs, text, className, genericReturnType, braceStart, newMethod, classGenericSpecs)
                     local paramStr = stripFirstParam(newMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        newMethod, className .. '.class', true, genericReturnType, classGenericNames)) do
+                        newMethod, className .. '.class', true, genericReturnType, classGenericSpecs)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(newMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -2441,7 +2551,7 @@ function OnSetText(uri, text)
                 elseif initMethod then
                     local paramStr = stripFirstParam(initMethod.params)
                     for _, docLine in ipairs(pl_methodDocs(
-                        initMethod, className .. '.class', true, genericReturnType, classGenericNames)) do
+                        initMethod, className .. '.class', true, genericReturnType, classGenericSpecs)) do
                         out[#out + 1] = docLine
                     end
                     for _, docLine in ipairs(pl_inferredParamDocs(initMethod, classmeta.fieldTypes, classmeta, __sc_classmeta[uri])) do
@@ -2456,7 +2566,7 @@ function OnSetText(uri, text)
                     local paramStr = newSource and stripFirstParam(newSource.params) or ''
                     if inheritedNewSource and newSource then
                         local sourceDocs = pl_methodDocs(
-                            newSource, className .. '.class', true, genericReturnType, classGenericNames)
+                            newSource, className .. '.class', true, genericReturnType, classGenericSpecs)
                         local sourceParams = newSource.params or ''
                         local sourceInferred = newSource.inferred or {}
                         for _, docLine in ipairs(sourceDocs) do
@@ -2469,7 +2579,7 @@ function OnSetText(uri, text)
                             end
                         end
                     elseif #classGenericNames > 0 then
-                        out[#out + 1] = '---@generic ' .. table.concat(classGenericNames, ', ')
+                        out[#out + 1] = '---@generic ' .. pl_genericSpecListText(classGenericSpecs)
                     end
                     out[#out + 1] = '---@return ' .. genericReturnType
                     out[#out + 1] = 'function ' .. className .. ':new(' .. paramStr .. ')return self.__proto end'
@@ -2509,7 +2619,7 @@ function OnSetText(uri, text)
                         local hasSelf = params:match('^%s*self%s*[,)]') ~= nil
                         out[#out + 1] = className .. '.__proto.' .. propertyName .. ' = ('
                         if #classGenericNames > 0 then
-                            out[#out + 1] = '    ---@generic ' .. table.concat(classGenericNames, ', ')
+                            out[#out + 1] = '    ---@generic ' .. pl_genericSpecListText(classGenericSpecs)
                         end
                         if hasSelf then
                             out[#out + 1] = '    ---@param self ' .. receiverType
@@ -2550,7 +2660,7 @@ function OnSetText(uri, text)
                         local receiverType = info.receiverType
                         local methodClassGenerics = nil
                         if m.kind == 'instance' or m.kind == 'meta' or m.kind == 'init' then
-                            methodClassGenerics = classGenericNames
+                            methodClassGenerics = classGenericSpecs
                         end
                         for _, docLine in ipairs(pl_methodDocs(
                             m, info.receiverType, nil, nil, methodClassGenerics)) do
@@ -2877,7 +2987,8 @@ local function pl_injectParams(ast, uri, classname, tableNode, classmeta)
                 if hasClassGenerics and method.kind ~= 'static' and method.kind ~= 'class' then
                     docGroup = {}
                     pl_addDoc(ast, value, 'generic',
-                        table.concat(classmeta.genericNames, ', '), value.start - 1, docGroup)
+                        pl_genericSpecListText(classmeta.genericSpecs),
+                        value.start - 1, docGroup)
                 end
                 local methodInfo = pl_methodInfo(method, classname, instanceType)
                 local receiverType = methodInfo.receiverType
