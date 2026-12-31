@@ -258,7 +258,7 @@ class "GenericInferReturn_gen" {
 local inferReturn
 local echoValue = inferReturn:echo(1)
 wantInt(echoValue)
-wantStr(echoValue) -- expect: 260:param-type-mismatch
+wantStr(echoValue) -- expect: 261:param-type-mismatch
 local label = inferReturn:label()
 wantStr(label)
-wantInt(label) -- expect: 263:param-type-mismatch
+wantInt(label) -- expect: 264:param-type-mismatch
