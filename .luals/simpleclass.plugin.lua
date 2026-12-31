@@ -1037,6 +1037,23 @@ local function pl_missingReferencedGenerics(docs, classGenericSpecs)
     local missing = pl_missingGenericSpecs(docs, classGenericSpecs)
     if #missing == 0 then return missing end
     local used = {}
+    local function markBoundDependencies()
+        local changed = true
+        while changed do
+            changed = false
+            for _, spec in ipairs(missing) do
+                if used[spec.name] and spec.bound then
+                    for _, dep in ipairs(missing) do
+                        if not used[dep.name]
+                            and pl_textReferencesName(spec.bound, dep.name) then
+                            used[dep.name] = true
+                            changed = true
+                        end
+                    end
+                end
+            end
+        end
+    end
     for _, line in ipairs(docs or {}) do
         local typeText = pl_docLineTypeText(line)
         if typeText then
@@ -1048,6 +1065,18 @@ local function pl_missingReferencedGenerics(docs, classGenericSpecs)
             end
         end
     end
+    -- 已写入方法文档的泛型约束（如 V: K）也可能依赖缺失的类泛型。
+    for _, spec in ipairs(pl_genericSpecs(docs or {})) do
+        if spec.bound then
+            for _, dep in ipairs(missing) do
+                if not used[dep.name]
+                    and pl_textReferencesName(spec.bound, dep.name) then
+                    used[dep.name] = true
+                end
+            end
+        end
+    end
+    markBoundDependencies()
     local result = {}
     for _, spec in ipairs(missing) do
         if used[spec.name] then
@@ -1845,18 +1874,19 @@ end
 
 local function pl_declareFieldNameType(line)
     local spec = line:match('^%-%-%-@field%s+(.+)$')
-    local name, typ
-    if spec then
-        local first, rest = spec:match('^([%w_]+)%s+(.+)$')
-        if first == 'public' or first == 'protected'
-            or first == 'private' or first == 'package' then
-            name, typ = rest:match('^([%w_]+)%s+(.+)$')
-        else
-            name, typ = first, rest
-        end
+    if not spec then return nil, nil end
+    local first, rest = spec:match('^([%w_]+)%s+(.+)$')
+    if first == 'public' or first == 'protected'
+        or first == 'private' or first == 'package' then
+        spec = rest
     end
+    local name, optional, typ = spec:match('^([%w_]+)(%??)%s+(.+)$')
     if name and typ then
-        return name, typ:gsub('%s+$', '')
+        typ = typ:gsub('%s+$', '')
+        if optional == '?' and typ:sub(-1) ~= '?' then
+            typ = typ .. '?'
+        end
+        return name, typ
     end
     return nil, nil
 end
@@ -2479,12 +2509,34 @@ local function pl_resolveClassGenericSpecs(classGenerics, methods, declareFields
             if found then break end
         end
         if found then
-            used[#used + 1] = spec
+            used[spec.name] = true
             usedCount = usedCount + 1
         end
     end
-    if usedCount > 0 then return used end
-    return declared
+    if usedCount == 0 then return declared end
+    -- 约束中引用的其他类泛型（例如 V: K）必须一并保留。
+    local changed = true
+    while changed do
+        changed = false
+        for _, spec in ipairs(declared) do
+            if used[spec.name] and spec.bound then
+                for _, dep in ipairs(declared) do
+                    if not used[dep.name]
+                        and pl_textReferencesName(spec.bound, dep.name) then
+                        used[dep.name] = true
+                        changed = true
+                    end
+                end
+            end
+        end
+    end
+    local result = {}
+    for _, spec in ipairs(declared) do
+        if used[spec.name] then
+            result[#result + 1] = spec
+        end
+    end
+    return result
 end
 
 ---@class diff

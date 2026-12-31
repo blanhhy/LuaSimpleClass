@@ -424,3 +424,5 @@ wantStr(returnFlow:maybe(true)) -- expect: 423:param-type-mismatch
 wantStr(returnFlow:explicitNil(true)) -- expect: 424:param-type-mismatch
 wantStr(returnFlow:both(true)) -- expect: 425:param-type-mismatch
 wantInt(returnFlow:both(true)) -- expect: 426:param-type-mismatch
+wantInt(returnFlow:maybe(true)) -- expect: 427:param-type-mismatch
+wantInt(returnFlow:explicitNil(true)) -- expect: 428:param-type-mismatch
