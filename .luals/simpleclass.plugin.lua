@@ -1843,23 +1843,31 @@ local function pl_emitOperator(out, operatorName, docs, params)
     end
 end
 
+local function pl_declareFieldNameType(line)
+    local spec = line:match('^%-%-%-@field%s+(.+)$')
+    local name, typ
+    if spec then
+        local first, rest = spec:match('^([%w_]+)%s+(.+)$')
+        if first == 'public' or first == 'protected'
+            or first == 'private' or first == 'package' then
+            name, typ = rest:match('^([%w_]+)%s+(.+)$')
+        else
+            name, typ = first, rest
+        end
+    end
+    if name and typ then
+        return name, typ:gsub('%s+$', '')
+    end
+    return nil, nil
+end
+
 -- 从类体字段声明和 getter 返回值建立属性类型索引。
 local function pl_fieldTypes(declareFields, methods)
     local types = {}
     for _, line in ipairs(declareFields or {}) do
-        local spec = line:match('^%-%-%-@field%s+(.+)$')
-        local name, typ
-        if spec then
-            local first, rest = spec:match('^([%w_]+)%s+(.+)$')
-            if first == 'public' or first == 'protected'
-                or first == 'private' or first == 'package' then
-                name, typ = rest:match('^([%w_]+)%s+(.+)$')
-            else
-                name, typ = first, rest
-            end
-        end
+        local name, typ = pl_declareFieldNameType(line)
         if name and typ then
-            types[name] = typ:gsub('%s+$', '')
+            types[name] = typ
         end
     end
     for _, method in ipairs(methods or {}) do
@@ -2744,8 +2752,26 @@ function OnSetText(uri, text)
                 out[#out + 1] = classLine
                 out[#out + 1] = '---@field private __class ' .. className .. '.class'
                 -- 表表层手写的 ---@field 透传到 ---@class 下的连续注释行，声明未在 __init 赋值的字段
+                local explicitFieldNames = {}
                 for _, df in ipairs(declareFields) do
                     out[#out + 1] = df
+                    local fieldName = pl_declareFieldNameType(df)
+                    if fieldName then
+                        explicitFieldNames[fieldName] = true
+                    end
+                end
+                -- 声明过的 property 也需要成为类字段，才能让泛型类的属性类型随实例类型绑定。
+                for propertyName, property in pairs(classmeta.properties) do
+                    if property.declared and property.getter and not explicitFieldNames[propertyName] then
+                        local propertyType = classmeta.fieldTypes[propertyName]
+                        if not propertyType then
+                            propertyType = pl_inferMethodReturnType(
+                                property.getter, classmeta, instanceType, __sc_classmeta[uri])
+                        end
+                        if propertyType then
+                            out[#out + 1] = '---@field ' .. propertyName .. ' ' .. propertyType
+                        end
+                    end
                 end
                 -- 元方法 → @operator 标注（元方法带 @return 才生成；参数全标注则附操作数类型）
                 for _, m in ipairs(methods) do
@@ -2881,7 +2907,8 @@ function OnSetText(uri, text)
                         if params:match('^%s*$') then
                             params = '_self'
                         end
-                        local hasSelf = params:match('^%s*self%s*[,)]') ~= nil
+                        local hasSelf = params:match('^%s*self%s*$') ~= nil
+                            or params:match('^%s*self%s*[,)]') ~= nil
                         out[#out + 1] = className .. '.__proto.' .. propertyName .. ' = ('
                         if #classGenericNames > 0 then
                             out[#out + 1] = '    ---@generic ' .. pl_genericSpecListText(classGenericSpecs)
