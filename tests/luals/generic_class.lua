@@ -298,3 +298,129 @@ class "GenericBound_gen" {
 ---@type GenericBound_gen<GenericBoundBase_gen>
 local bounded
 bounded:take(bounded.value)
+
+
+-- Return inference handles complex doc types and optional parameters.
+class "ReturnInferDocs_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param item string | integer
+    union = function(self, item)
+        return item
+    end;
+
+    ---@param item "hello world"
+    quoted = function(self, item)
+        return item
+    end;
+
+    ---@param item fun(x: integer): string
+    callback = function(self, item)
+        return item
+    end;
+
+    ---@param item? string
+    optional = function(self, item)
+        return item
+    end;
+}
+
+---@type ReturnInferDocs_gen<integer>
+local returnDocs
+local unionStr = returnDocs:union("x")
+wantStr(unionStr) -- expect: 332:param-type-mismatch
+local unionInt = returnDocs:union(1)
+wantInt(unionInt) -- expect: 334:param-type-mismatch
+local quotedValue = returnDocs:quoted("hello world")
+wantInt(quotedValue) -- expect: 336:param-type-mismatch
+local callbackValue = returnDocs:callback(function(x) return tostring(x) end)
+local callbackResult = callbackValue(1)
+wantInt(callbackResult) -- expect: 339:param-type-mismatch
+local optionalValue = returnDocs:optional()
+wantStr(optionalValue) -- expect: 341:param-type-mismatch
+
+---@param x boolean
+local function wantBool(x) end
+
+-- Cross-line binary operators must not be mistaken for a bare return value.
+class "ReturnInferOperators_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param item string
+    compare = function(self, item)
+        return item
+            == "text"
+    end;
+}
+
+---@type ReturnInferOperators_gen<integer>
+local returnOps
+local comparison = returnOps:compare("text")
+wantBool(comparison)
+wantStr(comparison) -- expect: 362:param-type-mismatch
+
+-- Shadowed or reassigned parameters and receivers are not valid type evidence.
+class "ReturnInferShadow_gen" {
+    ---@generic T
+    ---@field value T
+
+    ---@param item integer
+    shadow = function(self, item)
+        local item = "text"
+        return item
+    end;
+
+    ---@param item integer|string
+    assigned = function(self, item)
+        item = "text"
+        return item
+    end;
+
+    shadowSelf = function(self)
+        local self = 1
+        return self
+    end;
+}
+
+---@type ReturnInferShadow_gen<integer>
+local returnShadow
+wantStr(returnShadow:shadow(1))
+wantStr(returnShadow:assigned(1))
+wantInt(returnShadow:shadowSelf())
+
+-- Fallthrough and explicit nil returns both contribute nil to the inferred type.
+class "ReturnInferFlow_gen" {
+    ---@generic T
+    ---@field value T
+
+    maybe = function(self, flag)
+        if flag then
+            return self.value
+        end
+    end;
+
+    explicitNil = function(self, flag)
+        if flag then
+            return self.value
+        else
+            return nil
+        end
+    end;
+
+    both = function(self, flag)
+        if flag then
+            return self.value
+        else
+            return "other"
+        end
+    end;
+}
+
+---@type ReturnInferFlow_gen<integer>
+local returnFlow
+wantStr(returnFlow:maybe(true)) -- expect: 423:param-type-mismatch
+wantStr(returnFlow:explicitNil(true)) -- expect: 424:param-type-mismatch
+wantStr(returnFlow:both(true)) -- expect: 425:param-type-mismatch
+wantInt(returnFlow:both(true)) -- expect: 426:param-type-mismatch

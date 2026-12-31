@@ -1223,20 +1223,63 @@ local function pl_methodReturn(docs)
     return nil
 end
 
+local function pl_startsFunctionType(prefix)
+    local trimmed = prefix:gsub('^%s+', '')
+    return trimmed:match('^fun%f[^%w_]') ~= nil
+        or trimmed:match('^async%s+fun%f[^%w_]') ~= nil
+end
+
 local function pl_docTypePrefix(text)
     local depth = 0
     local n = #text
     local i = 1
+    local quote = nil
+    local inFunReturn = false
     while i <= n do
         local c = text:sub(i, i)
-        if c == '(' or c == '[' or c == '{' or c == '<' then
-            depth = depth + 1
-        elseif c == ')' or c == ']' or c == '}' or c == '>' then
-            if depth > 0 then depth = depth - 1 end
-        elseif (c == ' ' or c == '\t') and depth == 0 then
-            break
+        if quote then
+            if c == '\\' and i < n then
+                i = i + 2
+            elseif c == quote then
+                quote = nil
+                i = i + 1
+            else
+                i = i + 1
+            end
+        elseif c == '"' or c == "'" or c == '`' then
+            quote = c
+            i = i + 1
+        else
+            if c == '(' or c == '[' or c == '{' or c == '<' then
+                depth = depth + 1
+                i = i + 1
+            elseif c == ')' or c == ']' or c == '}' or c == '>' then
+                if depth > 0 then depth = depth - 1 end
+                i = i + 1
+            elseif c == ':' and depth == 0 and not inFunReturn then
+                if pl_startsFunctionType(text:sub(1, i - 1)) then
+                    inFunReturn = true
+                end
+                i = i + 1
+            elseif (c == ' ' or c == '\t') and depth == 0 then
+                local j = i
+                while j <= n and (text:sub(j, j) == ' ' or text:sub(j, j) == '\t') do
+                    j = j + 1
+                end
+                local prevC = text:sub(i - 1, i - 1)
+                local nextC = text:sub(j, j)
+                local continues = nextC == '|' or nextC == '&'
+                    or prevC == '|' or prevC == '&'
+                    or (inFunReturn and prevC == ':')
+                if continues then
+                    i = j
+                else
+                    break
+                end
+            else
+                i = i + 1
+            end
         end
-        i = i + 1
     end
     local typ = text:sub(1, i - 1):gsub('%s+$', '')
     if typ == '' then return nil end
@@ -1247,12 +1290,22 @@ local function pl_docsParamTypes(docs)
     local types = {}
     for _, line in ipairs(docs or {}) do
         local name, rest = line:match('^%-%-%-@param%s+([%w_]+)%s+(.*)$')
+        local optional = false
         if not name then
             name, rest = line:match('^%-%-%-@param%s+([%w_]+)%?%s+(.*)$')
+            optional = name ~= nil
         end
         if name and rest then
             local typ = pl_docTypePrefix(rest)
-            if typ then types[name] = typ end
+            if typ then
+                if optional and typ ~= 'nil' then
+                    if typ:find('[%s%(%)]') or typ:find('|') then
+                        typ = '(' .. typ .. ')'
+                    end
+                    typ = typ .. '|nil'
+                end
+                types[name] = typ
+            end
         end
     end
     return types
@@ -1320,6 +1373,216 @@ local function pl_tokenizeBody(body)
         end
     end
     return tokens
+end
+
+local pl_bodyContinuationSymbols = {
+    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
+    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
+    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
+}
+
+local function pl_blockKind(tok)
+    if tok and tok.kind == 'word' then
+        local v = tok.value
+        if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+            return v
+        end
+    end
+    return nil
+end
+
+local function pl_findBlockEnd(tokens, startIdx)
+    local kind = pl_blockKind(tokens[startIdx])
+    if not kind then return nil end
+    local stack = { kind }
+    local i = startIdx + 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+                stack[#stack + 1] = v
+            elseif v == 'end' then
+                if stack[#stack] ~= 'repeat' then
+                    stack[#stack] = nil
+                    if #stack == 0 then return i end
+                end
+            elseif v == 'until' then
+                if stack[#stack] == 'repeat' then
+                    stack[#stack] = nil
+                    if #stack == 0 then return i end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return nil
+end
+
+local function pl_findLoopEnd(tokens, startIdx)
+    local i = startIdx + 1
+    while i <= #tokens do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'do' then
+                return pl_findBlockEnd(tokens, i)
+            elseif v == 'function' or v == 'if' or v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e then return nil end
+                i = e
+            end
+        end
+        i = i + 1
+    end
+    return nil
+end
+
+local function pl_splitIfBranches(tokens, ifIdx, endIdx)
+    local branches = {}
+    local hasElse = false
+    local branchStart = ifIdx + 1
+    local i = ifIdx + 1
+    while i < endIdx do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e then return nil, false end
+                i = e
+            elseif v == 'elseif' or v == 'else' then
+                branches[#branches + 1] = { branchStart, i - 1 }
+                if v == 'else' then hasElse = true end
+                branchStart = i + 1
+            end
+        end
+        i = i + 1
+    end
+    branches[#branches + 1] = { branchStart, endIdx - 1 }
+    return branches, hasElse
+end
+
+local pl_blockAlwaysReturns
+pl_blockAlwaysReturns = function(tokens, startIdx, endIdx)
+    local i = startIdx
+    while i <= endIdx do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'return' then
+                return true
+            elseif v == 'if' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                local branches, hasElse = pl_splitIfBranches(tokens, i, e)
+                if branches and hasElse then
+                    local allReturn = true
+                    for _, br in ipairs(branches) do
+                        if not pl_blockAlwaysReturns(tokens, br[1], br[2]) then
+                            allReturn = false
+                            break
+                        end
+                    end
+                    if allReturn then return true end
+                end
+                i = e + 1
+            elseif v == 'do' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                if pl_blockAlwaysReturns(tokens, i + 1, e - 1) then return true end
+                i = e + 1
+            elseif v == 'while' or v == 'for' then
+                local e = pl_findLoopEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                i = e + 1
+            elseif v == 'repeat' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                if pl_blockAlwaysReturns(tokens, i + 1, e - 1) then return true end
+                i = e + 1
+            elseif v == 'function' then
+                local e = pl_findBlockEnd(tokens, i)
+                if not e or e > endIdx then return false end
+                i = e + 1
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+    return false
+end
+
+local function pl_bodyUnsafeNames(tokens)
+    local unsafe = {}
+    local n = #tokens
+    local function markAssignmentBefore(eqIdx)
+        local j = eqIdx - 1
+        while j >= 1 do
+            local t = tokens[j]
+            if t.kind ~= 'word' then break end
+            local prev = tokens[j - 1]
+            if not (prev and prev.kind == 'symbol'
+                and (prev.value == '.' or prev.value == ':')) then
+                unsafe[t.value] = true
+            end
+            if prev and prev.kind == 'symbol' and prev.value == ',' then
+                j = j - 2
+            else
+                break
+            end
+        end
+    end
+    for i = 1, n do
+        local tok = tokens[i]
+        if tok.kind == 'word' then
+            local v = tok.value
+            if v == 'local' then
+                local j = i + 1
+                if tokens[j] and tokens[j].kind == 'word' and tokens[j].value == 'function' then
+                    j = j + 1
+                    if tokens[j] and tokens[j].kind == 'word' then
+                        unsafe[tokens[j].value] = true
+                    end
+                else
+                    while j <= n and tokens[j].kind == 'word' do
+                        unsafe[tokens[j].value] = true
+                        j = j + 1
+                        if tokens[j] and tokens[j].kind == 'symbol' and tokens[j].value == ',' then
+                            j = j + 1
+                        else
+                            break
+                        end
+                    end
+                end
+            elseif v == 'for' then
+                local j = i + 1
+                while j <= n do
+                    local t = tokens[j]
+                    if t.kind == 'word' then
+                        if t.value == 'in' then break end
+                        unsafe[t.value] = true
+                    elseif t.kind == 'symbol' and t.value == '=' then
+                        break
+                    elseif not (t.kind == 'symbol' and t.value == ',') then
+                        break
+                    end
+                    j = j + 1
+                end
+            end
+        elseif tok.kind == 'symbol' and tok.value == '=' then
+            local prev = tokens[i - 1]
+            local nextTok = tokens[i + 1]
+            local isComparison = (prev and prev.kind == 'symbol' and prev.value == '=')
+                or (nextTok and nextTok.kind == 'symbol' and nextTok.value == '=')
+            if not isComparison then
+                markAssignmentBefore(i)
+            end
+        end
+    end
+    return unsafe
 end
 
 local function pl_bodyReturns(body)
@@ -1391,23 +1654,15 @@ local function pl_bodyReturns(body)
                     expr = {}
                 elseif endedByLine and j <= #tokens then
                     local nextTok = tokens[j]
-                    local continues = nextTok.kind == 'symbol' and (
-                        nextTok.value == '.' or nextTok.value == '[' or nextTok.value == '('
-                        or nextTok.value == ':' or nextTok.value == ','
-                        or nextTok.value == '+' or nextTok.value == '-' or nextTok.value == '*'
-                        or nextTok.value == '/' or nextTok.value == '%' or nextTok.value == '^')
+                    local continues = nextTok.kind == 'symbol'
+                        and pl_bodyContinuationSymbols[nextTok.value] == true
                     if not continues and nextTok.kind == 'word' then
                         continues = nextTok.value == 'and' or nextTok.value == 'or'
                     end
                     if not continues and #expr > 0 then
                         local prev = expr[#expr]
-                        if prev.kind == 'symbol' and (
-                            prev.value == '.' or prev.value == ':' or prev.value == ','
-                            or prev.value == '+' or prev.value == '-' or prev.value == '*'
-                            or prev.value == '/' or prev.value == '%' or prev.value == '^') then
-                            continues = true
-                        elseif prev.kind == 'symbol' and prev.value == '.'
-                            and nextTok.value == '.' then
+                        if prev.kind == 'symbol'
+                            and pl_bodyContinuationSymbols[prev.value] == true then
                             continues = true
                         elseif prev.kind == 'word' and (
                             prev.value == 'and' or prev.value == 'or') then
@@ -1421,7 +1676,7 @@ local function pl_bodyReturns(body)
         end
         i = i + 1
     end
-    return returns
+    return returns, tokens
 end
 
 local function pl_inferReturnTokenType(tokens, receiverName, instanceType, paramTypes, fieldTypes)
@@ -1499,11 +1754,14 @@ local function pl_inferMethodReturnType(method, classmeta, instanceType, allmeta
             return nil
         end
     end
-    local returns = pl_bodyReturns(method.body)
+    local returns, tokens = pl_bodyReturns(method.body)
     if #returns == 0 then return nil end
+    local unsafe = pl_bodyUnsafeNames(tokens)
     local paramTypes = pl_docsParamTypes(method.docs)
     local receiverName = getFirstParamName(method.params) or 'self'
-    paramTypes[receiverName] = nil
+    if unsafe[receiverName] then receiverName = nil end
+    if receiverName then paramTypes[receiverName] = nil end
+    for name in pairs(unsafe) do paramTypes[name] = nil end
     local fieldTypes = {}
     local seenMeta = {}
     local function addFields(meta)
@@ -1519,16 +1777,23 @@ local function pl_inferMethodReturnType(method, classmeta, instanceType, allmeta
     addFields(classmeta)
     local types = {}
     local seenType = {}
+    local hasNil = false
     for _, expr in ipairs(returns) do
         local typ = pl_inferReturnTokenType(
             expr, receiverName, instanceType, paramTypes, fieldTypes)
         if not typ then return nil end
-        if typ ~= 'nil' and not seenType[typ] then
+        if typ == 'nil' then
+            hasNil = true
+        elseif not seenType[typ] then
             seenType[typ] = true
             types[#types + 1] = typ
         end
     end
+    if not pl_blockAlwaysReturns(tokens, 1, #tokens) then
+        hasNil = true
+    end
     if #types == 0 then return nil end
+    if hasNil then types[#types + 1] = 'nil' end
     if #types == 1 then return types[1] end
     for i, typ in ipairs(types) do
         if typ:find('[%s%(%)]') or typ:find('|') then
