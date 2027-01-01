@@ -22,23 +22,6 @@ local ENABLE_PATCHES = {
     'for_call_operator';
 }
 
---[[
-插件结构总览（自底向上，贴近文本的模块在前，业务逻辑与钩子在最后）：
-
-  1. Lexer      纯文本扫描基元（字符串/长括号/注释/括号匹配）
-  2. DocType    LuaDoc 类型表达式解析
-  3. DocTags    LuaDoc 标签、重载、泛型与参数类型
-  4. Body       方法体词法、块结构与 super 调用分析
-  5. Syntax     DSL 语法块与类体方法表解析
-  6. Analyzer   类型推导、类元数据构建与语义查询
-  7. Emitter    差分生成与虚拟声明代码输出
-  8. Generator  文本重写主流程（解析 -> 建模 -> 生成）
-  9. AstBridge  LuaLS AST 注入（编辑器悬停/字段推断）
- 10. Diagnostics 自定义诊断器（LuaLS 诊断回调）
- 11. Patcher    LuaLS VM 补丁加载
- 12. Hooks      OnSetText / OnTransformAst 与单元测试导出
-]]
-
 -- ============================================================================
 -- 0. 公共类型定义
 -- ============================================================================
@@ -58,6 +41,13 @@ local ENABLE_PATCHES = {
 ---| 'class'
 ---| 'static'
 ---| 'instance'
+
+---词法扫描中需要在 C 层 string.find 匹配的特殊字符集合。
+---@alias SimpleClassPlugin.CodePattern '["\'%[%-]'
+---@alias SimpleClassPlugin.BracePattern '[{}"\'%[%-]'
+---@alias SimpleClassPlugin.FieldPattern '[(){}%[%]"\'\n,;%-]'
+---@alias SimpleClassPlugin.ParenPattern '[()"\'%[%-]'
+---@alias SimpleClassPlugin.ArgPattern '[(){}%[%],"\'%-]'
 
 ---@class SimpleClassPlugin.Range
 ---@field start integer
@@ -309,89 +299,17 @@ function Lexer.skipBacktick(text, i)
     return n + 1
 end
 
----@alias SimpleClassPlugin.LexKind 'code'|'short'|'long'|'comment'|'backtick'
-
----读取从 i 开始的下一段词法片段；code 每次前进一个字符，其余整段跳过。
----@param text string
----@param i integer
----@param skipBacktick? boolean 是否把反引号内容也视为独立片段
----@return integer nextPos
----@return SimpleClassPlugin.LexKind kind
----@return integer finish
-function Lexer.step(text, i, skipBacktick)
-    local n = #text
-    local c = text:sub(i, i)
-    if c == '"' or c == "'" then
-        local e = Lexer.skipShortString(text, i)
-        return e, 'short', math.min(e - 1, n)
-    elseif c == '[' then
-        local e = Lexer.skipLongBracket(text, i)
-        if e then
-            return e, 'long', math.min(e - 1, n)
-        end
-    elseif c == '-' and text:sub(i + 1, i + 1) == '-' then
-        local e = Lexer.skipComment(text, i)
-        return e, 'comment', math.min(e - 1, n)
-    elseif skipBacktick and c == '`' then
-        local e = Lexer.skipBacktick(text, i)
-        return e, 'backtick', math.min(e - 1, n)
-    end
-    return i + 1, 'code', i
-end
-
-local stringByte = string.byte
-
----查找 [from, limit] 范围内的下一个代码字符，跳过字符串、长括号与注释。
----调用方须保证 1 <= from 且 limit <= #text。
----@param text string
----@param from integer
----@param limit integer
----@return integer? pos
-function Lexer.nextCode(text, from, limit)
-    local i = from
-    while i <= limit do
-        local b = stringByte(text, i)
-        if b == 34 or b == 39 then
-            i = Lexer.skipShortString(text, i)
-        elseif b == 91 then
-            local e = Lexer.skipLongBracket(text, i)
-            if e then
-                i = e
-            else
-                return i
-            end
-        elseif b == 45 and stringByte(text, i + 1) == 45 then
-            i = Lexer.skipComment(text, i)
-        else
-            return i
-        end
-    end
-    return nil
-end
-
--- 候选中止字符集：用 string.find 在 C 层跳过普通代码字符，避免逐字符调用 nextCode。
-local CODE_SPECIALS = '["\'%[%-]'
-local BRACE_SPECIALS = '[{}"\'%[%-]'
-local FIELD_SPECIALS = '[(){}%[%]"\'\n,;%-]'
-local PAREN_SPECIALS = '[()"\'%[%-]'
-local ARG_SPECIALS = '[(){}%[%],"\'%-]'
-
----@param text string
----@return integer
-function Lexer.countNewlines(text)
-    local _, count = text:gsub('\n', '')
-    return count
-end
-
 ---@param text string
 ---@param startPos integer
 ---@return integer?
 function Lexer.findBraceEnd(text, startPos)
+    ---@type SimpleClassPlugin.BracePattern
+    local specials = '[{}"\'%[%-]'
     local depth = 0
     local i = startPos
     local n = #text
     while i <= n do
-        local pos = text:find(BRACE_SPECIALS, i)
+        local pos = text:find(specials, i)
         if not pos then return nil end
         local c = text:sub(pos, pos)
         if c == '"' or c == "'" then
@@ -431,11 +349,13 @@ end
 ---@param start integer
 ---@return integer
 function Lexer.findFieldEnd(body, start)
+    ---@type SimpleClassPlugin.FieldPattern
+    local specials = '[(){}%[%]"\'\n,;%-]'
     local n = #body
     local depth = 0
     local i = start
     while i <= n do
-        local pos = body:find(FIELD_SPECIALS, i)
+        local pos = body:find(specials, i)
         if not pos then return n + 1 end
         local c = body:sub(pos, pos)
         if c == '"' or c == "'" then
@@ -473,11 +393,13 @@ end
 ---@param open integer
 ---@return integer?
 function Lexer.findMatchingParen(text, open)
+    ---@type SimpleClassPlugin.ParenPattern
+    local specials = '[()"\'%[%-]'
     local depth = 1
     local i = open + 1
     local n = #text
     while i <= n do
-        local pos = text:find(PAREN_SPECIALS, i)
+        local pos = text:find(specials, i)
         if not pos then return nil end
         local c = text:sub(pos, pos)
         if c == '"' or c == "'" then
@@ -523,11 +445,13 @@ end
 ---@param keyword string
 ---@return integer?
 function Lexer.findDslKeyword(text, from, keyword)
+    ---@type SimpleClassPlugin.CodePattern
+    local codeSpecials = '["\'%[%-]'
     local n = #text
     local klen = #keyword
     local i = from
     while i <= n do
-        local special = text:find(CODE_SPECIALS, i)
+        local special = text:find(codeSpecials, i)
         local segEnd = (special and special - 1) or n
         local search = i
         while search + klen - 1 <= segEnd do
@@ -567,9 +491,11 @@ end
 ---@param target integer
 ---@return boolean
 function Lexer.isCodePosition(text, target)
+    ---@type SimpleClassPlugin.CodePattern
+    local codeSpecials = '["\'%[%-]'
     local i = 1
     while i < target do
-        local pos = text:find(CODE_SPECIALS, i)
+        local pos = text:find(codeSpecials, i)
         if not pos or pos >= target then return true end
         local c = text:sub(pos, pos)
         if c == '"' or c == "'" then
@@ -595,9 +521,10 @@ function Lexer.isCodePosition(text, target)
     return true
 end
 
+---收集 start 之前的连续 LuaDoc 注释行，返回带位置的结构化文档行。
 ---@param body string
 ---@param start integer
----@return string[]
+---@return SimpleClassPlugin.DocLine[]
 function Lexer.leadingDocs(body, start)
     local docs = {}
     local ci = start - 1
@@ -605,21 +532,30 @@ function Lexer.leadingDocs(body, start)
         while ci >= 1 and (body:sub(ci, ci) == ' ' or body:sub(ci, ci) == '\t') do
             ci = ci - 1
         end
-        if ci >= 1 and body:sub(ci, ci) == '\n' then
-            ci = ci - 1
-            local lineEnd = ci
-            while ci >= 1 and body:sub(ci, ci) ~= '\n' do
-                ci = ci - 1
-            end
-            local line = body:sub(ci + 1, lineEnd):gsub('^%s+', '')
-            if line:match('^%-%-%-') then
-                table.insert(docs, 1, line)
-            else
-                break
-            end
-        else
+        if ci < 1 or body:sub(ci, ci) ~= '\n' then
             break
         end
+        ci = ci - 1
+        local lineEnd = ci
+        while ci >= 1 and body:sub(ci, ci) ~= '\n' do
+            ci = ci - 1
+        end
+        local lineStart = ci + 1
+        local line = body:sub(lineStart, lineEnd)
+        local tline = line:gsub('^%s+', '')
+        if tline:match('^%-%-%-@field') then
+            -- ---@field 属于类字段声明而非成员文档，并截断其上方注解。
+            break
+        end
+        if not line:match('^%s*---') then
+            break
+        end
+        table.insert(docs, 1, {
+            text = tline,
+            start = lineStart,
+            finish = lineEnd,
+            indent = line:match('^[ \t]*') or '',
+        })
     end
     return docs
 end
@@ -633,7 +569,6 @@ local DocType = {}
 ---@param kind 'string'|'code'|'name'|'symbol'|'integer'
 ---@param s integer
 ---@param e integer
----@return nil
 local function pushDocTypeToken(tokens, text, kind, s, e)
     tokens[#tokens + 1] = {
         kind = kind,
@@ -1292,7 +1227,6 @@ function DocTags.missingReferencedGenerics(docs, classGenericSpecs)
     local missing = DocTags.missingGenericSpecs(docs, classGenericSpecs)
     if #missing == 0 then return missing end
     local used = {}
-    ---@return nil
     local function markBoundDependencies()
         local changed = true
         while changed do
@@ -1403,7 +1337,6 @@ function DocTags.genericSpecs(lines)
     local seen = {}
     ---@param name string?
     ---@param bound string?
-    ---@return nil
     local function add(name, bound)
         if name and name ~= '' and not seen[name] then
             seen[name] = true
@@ -1500,13 +1433,15 @@ function Body.tokenize(body)
             i = i + 1
         elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
             local e = Lexer.skipComment(body, i)
-            line = line + Lexer.countNewlines(body:sub(i, e - 1))
+            local _, newlines = body:sub(i, e - 1):gsub('\n', '')
+            line = line + newlines
             i = e
         elseif c == '"' or c == "'" then
             local startLine = line
             local startPos = i
             local e = Lexer.skipShortString(body, i)
-            line = line + Lexer.countNewlines(body:sub(i, e - 1))
+            local _, newlines = body:sub(i, e - 1):gsub('\n', '')
+            line = line + newlines
             tokens[#tokens + 1] = {
                 kind = 'string', value = 'string', line = startLine,
                 start = startPos, finish = math.min(e - 1, n),
@@ -1517,7 +1452,8 @@ function Body.tokenize(body)
             if e then
                 local startLine = line
                 local startPos = i
-                line = line + Lexer.countNewlines(body:sub(i, e - 1))
+                local _, newlines = body:sub(i, e - 1):gsub('\n', '')
+                line = line + newlines
                 tokens[#tokens + 1] = {
                     kind = 'string', value = 'string', line = startLine,
                     start = startPos, finish = math.min(e - 1, n),
@@ -1753,7 +1689,6 @@ end
 ---@param tokens SimpleClassPlugin.Token[]
 ---@param unsafe table<string, boolean>
 ---@param eqIdx integer
----@return nil
 local function markAssignmentBefore(tokens, unsafe, eqIdx)
     local j = eqIdx - 1
     while j >= 1 do
@@ -1931,6 +1866,8 @@ end
 ---@param close integer
 ---@return string[]
 function Body.splitCallArgs(body, open, close)
+    ---@type SimpleClassPlugin.ArgPattern
+    local specials = '[(){}%[%],"\'%-]'
     local args = {}
     local round, curly, square = 0, 0, 0
     local start = open
@@ -1938,7 +1875,7 @@ function Body.splitCallArgs(body, open, close)
     if limit > #body then limit = #body end
     local i = open
     while i <= limit do
-        local pos = body:find(ARG_SPECIALS, i)
+        local pos = body:find(specials, i)
         if not pos or pos > limit then break end
         local c = body:sub(pos, pos)
         if c == '"' or c == "'" then
@@ -2386,7 +2323,11 @@ function Syntax.parseAliasEntry(body, start, aliasNames)
         finish = Lexer.findFieldEnd(body, start)
     end
     local before = body:sub(1, start - 1)
-    local docs = Lexer.leadingDocs(body, start)
+    local docLines = Lexer.leadingDocs(body, start)
+    local docs = {}
+    for idx, dl in ipairs(docLines) do
+        docs[idx] = dl.text
+    end
     local isOverride = before:match('^%s*%-%-%-@override%s*$')
         or before:match('\n%s*%-%-%-@override%s*$')
     return {
@@ -2477,39 +2418,10 @@ function Syntax.parseMethods(body, aliasNames)
             i = fieldEnd
         else
 
+        local docLines = Lexer.leadingDocs(body, i)
         local commentLines = {}
-        local docLines = {}
-        local ci = i - 1
-        while ci >= 1 do
-            while ci >= 1 and (body:sub(ci, ci) == ' ' or body:sub(ci, ci) == '\t') do
-                ci = ci - 1
-            end
-            if ci >= 1 and body:sub(ci, ci) == '\n' then
-                ci = ci - 1
-                local lineEnd = ci
-                while ci >= 1 and body:sub(ci, ci) ~= '\n' do
-                    ci = ci - 1
-                end
-                local lineStart = ci + 1
-                local line = body:sub(lineStart, lineEnd)
-                local tline = line:gsub('^%s+', '')
-                if tline:match('^%-%-%-@field') then
-                    -- ---@field 属于类字段声明而非函数文档，并截断其上方注解
-                    break
-                elseif line:match('^%s*---') then
-                    table.insert(commentLines, 1, tline)
-                    table.insert(docLines, 1, {
-                        text = tline,
-                        start = lineStart,
-                        finish = lineEnd,
-                        indent = line:match('^[ \t]*') or '',
-                    })
-                else
-                    break
-                end
-            else
-                break
-            end
+        for idx, dl in ipairs(docLines) do
+            commentLines[idx] = dl.text
         end
 
         local rest = body:sub(afterFieldStart, math.min(afterFieldStart + 30, n))
@@ -2618,9 +2530,24 @@ function Syntax.collectInterfaceFields(body)
     local n = #body
     local i = 1
     while i <= n do
-        local nextPos, kind, finish = Lexer.step(body, i, false)
-        if kind == 'code' then
-            local c = body:sub(i, i)
+        local c = body:sub(i, i)
+        if c == '"' or c == "'" then
+            local e = Lexer.skipShortString(body, i)
+            if round == 0 and curly == 0 and square == 0 and e > i + 2 then
+                fields[#fields + 1] = body:sub(i + 1, e - 2)
+            end
+            i = e
+        elseif c == '[' then
+            local e = Lexer.skipLongBracket(body, i)
+            if e then
+                i = e
+            else
+                square = square + 1
+                i = i + 1
+            end
+        elseif c == '-' and body:sub(i + 1, i + 1) == '-' then
+            i = Lexer.skipComment(body, i)
+        else
             if c == '(' then
                 round = round + 1
             elseif c == ')' then
@@ -2629,17 +2556,11 @@ function Syntax.collectInterfaceFields(body)
                 curly = curly + 1
             elseif c == '}' then
                 if curly > 0 then curly = curly - 1 end
-            elseif c == '[' then
-                square = square + 1
             elseif c == ']' then
                 if square > 0 then square = square - 1 end
             end
-        elseif kind == 'short' then
-            if round == 0 and curly == 0 and square == 0 and finish > i + 1 then
-                fields[#fields + 1] = body:sub(i + 1, finish - 1)
-            end
+            i = i + 1
         end
-        i = nextPos
     end
     return fields
 end
@@ -2891,7 +2812,6 @@ function Analyzer.inferMethodReturnType(method, classmeta, instanceType, allmeta
     local fieldTypes = {}
     local seenMeta = {}
     ---@param meta SimpleClassPlugin.ClassMeta?
-    ---@return nil
     local function addFields(meta)
         if not meta or seenMeta[meta] then return end
         seenMeta[meta] = true
@@ -2992,7 +2912,6 @@ function Analyzer.methodParamTypes(method, fieldTypes)
 
     ---@param name string?
     ---@param typ string?
-    ---@return nil
     local function add(name, typ)
         if not name or not typ or name == params[1]
             or conflicted[name] or DocTags.hasParamDoc(method.docs, name) then
@@ -3042,7 +2961,6 @@ function Analyzer.superParamTypes(method, classmeta, allmeta)
 
     ---@param name string?
     ---@param typ string?
-    ---@return nil
     local function add(name, typ)
         if not name or not typ or not need(name) then return end
         extra[name] = typ
@@ -3321,7 +3239,6 @@ function Analyzer.buildClassMeta(block, parsed, allmeta)
     local constructorGenericNames = {}
     local seenConstructorGeneric = {}
     ---@param name string?
-    ---@return nil
     local function addConstructorGeneric(name)
         if name and name ~= '' and not seenConstructorGeneric[name] then
             seenConstructorGeneric[name] = true
@@ -3445,7 +3362,6 @@ local Emitter = {}
 ---@param braceStart integer
 ---@param method SimpleClassPlugin.Method
 ---@param classGenericSpecs SimpleClassPlugin.GenericSpec[]?
----@return nil
 function Emitter.rewriteMethodSourceGenerics(diffs, text, braceStart, method, classGenericSpecs)
     local missingGenerics = DocTags.missingReferencedGenerics(method.docs, classGenericSpecs)
     if #missingGenerics == 0 then return end
@@ -3571,7 +3487,6 @@ function Emitter.constructorAlias(className, method, receiverType, returnType, g
                 local overloadGenerics = {}
                 local seenOverloadGeneric = {}
                 ---@param name string?
-                ---@return nil
                 local function addOverloadGeneric(name)
                     if name and name ~= '' and not seenOverloadGeneric[name] then
                         seenOverloadGeneric[name] = true
@@ -3617,7 +3532,6 @@ end
 ---@param operatorName string?
 ---@param docs string[]?
 ---@param params string?
----@return nil
 function Emitter.emitOperator(out, operatorName, docs, params)
     local userOperator
     for _, line in ipairs(docs or {}) do
@@ -3663,7 +3577,6 @@ end
 ---@param braceStart integer
 ---@param method SimpleClassPlugin.Method?
 ---@param classGenericSpecs SimpleClassPlugin.GenericSpec[]?
----@return nil
 function Emitter.rewriteNewSourceDocs(diffs, text, className, returnType, braceStart, method, classGenericSpecs)
     if not method then return end
 
@@ -3753,7 +3666,6 @@ local Generator = {}
 ---输出接口对应的虚拟类型声明。
 ---@param block SimpleClassPlugin.InterfaceBlock
 ---@param diffs diff[]
----@return nil
 function Emitter.emitInterface(block, diffs)
     local iname = block.name
     local extendsList = block.extends
@@ -3802,7 +3714,6 @@ end
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
----@return nil
 function Emitter.emitTypeDeclarations(out, block, build, allmeta)
     local className = block.className
     local parentName = block.parentName
@@ -3938,7 +3849,6 @@ end
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
----@return nil
 function Emitter.emitConstructor(out, block, build, allmeta)
     local className = block.className
     local classmeta = build.classMeta
@@ -4016,7 +3926,6 @@ end
 ---@param out string[]
 ---@param className string
 ---@param fields SimpleClassPlugin.Field[]
----@return nil
 function Emitter.emitFields(out, className, fields)
     for _, f in ipairs(fields) do
         local isStatic = Syntax.isStaticMember(f.docs)
@@ -4036,7 +3945,6 @@ end
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
----@return nil
 function Emitter.emitProperties(out, block, build, allmeta)
     local className = block.className
     local classmeta = build.classMeta
@@ -4096,7 +4004,6 @@ end
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
----@return nil
 function Emitter.emitMethods(out, block, build, allmeta)
     local className = block.className
     local classmeta = build.classMeta
@@ -4157,7 +4064,6 @@ end
 ---@param diffs diff[]
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
----@return nil
 function Emitter.emitAliases(out, diffs, block, build)
     local className = block.className
     local braceStart = block.braceStart
@@ -4200,7 +4106,6 @@ end
 ---@param diffs diff[]
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param parsed SimpleClassPlugin.ParseMethodsResult
----@return nil
 function Emitter.emitDeclareFieldGuard(out, diffs, block, parsed)
     if #parsed.declareFields > 0 then
         -- 原始类体里的 ---@field（其前无 ---@class）会触发 doc-field-no-class。
@@ -4219,7 +4124,6 @@ end
 ---@param text string
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
----@return nil
 function Emitter.emitSuperStubs(diffs, text, block, build)
     local className = block.className
     local parentName = block.parentName
@@ -4278,7 +4182,6 @@ end
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
 ---@param diffs diff[]
----@return nil
 function Emitter.emitClass(uri, text, block, build, allmeta, diffs)
     local className = block.className
     local braceStart = block.braceStart
@@ -4447,7 +4350,6 @@ end
 ---@param ast table
 ---@param param table?
 ---@param classname string?
----@return nil
 function AstBridge.bindClassToParam(ast, param, classname)
     if not param or not classname then
         return
@@ -4473,7 +4375,6 @@ end
 ---@param ast table
 ---@param source table?
 ---@param classname string?
----@return nil
 function AstBridge.bindCreatedInstance(ast, source, classname)
     if not source or source.type ~= 'local' or not classname
     or guide.isParam(source) then
@@ -4523,7 +4424,6 @@ end
 ---@param classname string
 ---@param tableNode table?
 ---@param classmeta SimpleClassPlugin.ClassMeta?
----@return nil
 function AstBridge.injectParams(ast, uri, classname, tableNode, classmeta)
     if not tableNode or tableNode.type ~= 'table' then
         return
@@ -4587,7 +4487,6 @@ function AstBridge.injectParams(ast, uri, classname, tableNode, classmeta)
                 if methodInfo.ownerType == classname .. '.class'
                 and methodInfo.receiverName then
                     ---@param source table
-                    ---@return nil
                     local function bindCreated(source)
                         if source.type ~= 'local' then
                             return
@@ -4639,7 +4538,6 @@ end
 function AstBridge.transform(uri, ast)
     if ok_luadoc and ok_guide and type(ast) == 'table' and ast.type == 'main' then
         ---@param node table
-        ---@return nil
         local function transformNode(node)
             if node.type == 'call' and node.args then
                 local classname = AstBridge.getClassName(node)
@@ -4693,7 +4591,6 @@ local Diagnostics = {}
 ---@param severity SimpleClassPlugin.DiagnosticSeverity
 ---@param status SimpleClassPlugin.FileStatus
 ---@param handler? SimpleClassPlugin.DiagnosticHandler
----@return nil
 function Diagnostics.register(name, severity, status, handler)
     diag.register { name } {
         group    = 'simpleclass',
@@ -4706,48 +4603,8 @@ function Diagnostics.register(name, severity, status, handler)
 end
 
 ---清除 LuaLS 诊断注册缓存，强制下次重建。
----@return nil
 function Diagnostics.flush()
     diag._diagAndErrNames = nil
-end
-
----@param text any
----@return boolean
-function Diagnostics.hasImportMarker(text)
-    if type(text) ~= 'string' then
-        return false
-    end
-    local n = #text
-    local i = 1
-    if text:sub(1, 3) == '\239\187\191' then
-        i = 4
-    end
-    while i <= n do
-        while i <= n and text:sub(i, i):match('%s') do
-            i = i + 1
-        end
-        if i > n then
-            return false
-        end
-
-        if text:sub(i, i) == '-' and text:sub(i + 1, i + 1) == '-' then
-            local after = i + 2
-            local longEnd = after <= n and Lexer.skipLongBracket(text, after)
-            if longEnd then
-                i = longEnd
-            else
-                local finish = text:find('\n', i, true) or (n + 1)
-                local line = text:sub(i, finish - 1)
-                if line:match('^%-%-%-%s*@simpleclass%s+local%-import%s*$') then
-                    return true
-                end
-                i = finish
-            end
-        else
-            return false
-        end
-    end
-    return false
 end
 
 ---@param source any
@@ -4814,17 +4671,7 @@ function Diagnostics.rangeFromOriginal(state, startOffset, finishOffset)
 end
 
 ---@param uri string
----@param name string
----@return boolean
-function Diagnostics.isBuiltinDisabled(uri, name)
-    if not ok_config or not config.get then return false end
-    local ok, builtin = pcall(config.get, uri, 'Lua.runtime.builtin')
-    return ok and type(builtin) == 'table' and builtin[name] == 'disable'
-end
-
----@param uri string
 ---@param callback SimpleClassPlugin.DiagnosticCallback
----@return nil
 function Diagnostics.checkMissingImplements(uri, callback)
     local state = files.getState(uri)
     if not state then return end
@@ -4937,7 +4784,6 @@ end
 
 ---@param uri string
 ---@param callback SimpleClassPlugin.DiagnosticCallback
----@return nil
 function Diagnostics.checkInvalidOverride(uri, callback)
     local state = files.getState(uri)
     local classes = State.overridePos[uri]
@@ -4948,7 +4794,6 @@ function Diagnostics.checkInvalidOverride(uri, callback)
         local metaCandidates = {}
         ---@param candidates table<string, boolean>
         ---@param global table?
-        ---@return nil
         local function addCandidates(candidates, global)
             if not global then return end
             for _, set in ipairs(AstBridge.docClassSets(global, uri)) do
@@ -4989,18 +4834,39 @@ end
 
 ---@param uri string
 ---@param callback SimpleClassPlugin.DiagnosticCallback
----@return nil
 function Diagnostics.checkMissingImport(uri, callback)
     local state = files.getState(uri)
     if not state then return end
 
     local text = state.originText or state.text or state.lua
-    if not Diagnostics.hasImportMarker(text) then
-        return
+    if type(text) ~= 'string' then return end
+    local i = text:sub(1, 3) == '\239\187\191' and 4 or 1
+    local n = #text
+
+    local hasMarker = false
+    while i <= n do
+        while i <= n and text:sub(i, i):match('%s') do
+            i = i + 1
+        end
+        if i > n then break end
+        if text:sub(i, i) ~= '-' or text:sub(i + 1, i + 1) ~= '-' then break end
+        local after = i + 2
+        local longEnd = after <= n and Lexer.skipLongBracket(text, after)
+        if longEnd then
+            i = longEnd
+        else
+            local finish = text:find('\n', i, true) or (n + 1)
+            local line = text:sub(i, finish - 1)
+            if line:match('^%-%-%-%s*@simpleclass%s+local%-import%s*$') then
+                hasMarker = true
+                break
+            end
+            i = finish
+        end
     end
+    if not hasMarker then return end
 
     ---@param source table
-    ---@return nil
     local function checkGlobal(source)
         local canonicalName = Diagnostics.getCanonicalVariableName(source, uri)
         if canonicalName and canonicalName:match('^simpleclass%.') then
@@ -5015,11 +4881,13 @@ function Diagnostics.checkMissingImport(uri, callback)
     guide.eachSourceType(state.ast, 'getglobal', checkGlobal)
 end
 
+
 ---@param uri string
 ---@param callback SimpleClassPlugin.DiagnosticCallback
----@return nil
 function Diagnostics.checkZeroArgSuper(uri, callback)
-    if not Diagnostics.isBuiltinDisabled(uri, 'debug') then return end
+    if not ok_config or not config.get then return end
+    local ok, builtin = pcall(config.get, uri, 'Lua.runtime.builtin')
+    if not ok or type(builtin) ~= 'table' or builtin.debug ~= 'disable' then return end
     local state = files.getState(uri)
     local text = state and (state.originText or files.getOriginText(uri))
     if not state or type(text) ~= 'string' then return end
@@ -5050,7 +4918,6 @@ function Diagnostics.checkZeroArgSuper(uri, callback)
 end
 
 ---注册全部插件诊断器；LuaLS 内部模块缺失时静默跳过。
----@return nil
 function Diagnostics.setup()
     if not (ok_files and ok_define and ok_diag and ok_vm and ok_guide) then
         return
@@ -5152,7 +5019,6 @@ end
 
 ---按顺序应用一组补丁。
 ---@param names string[]
----@return nil
 function Patcher.run(names)
     for _, name in ipairs(names or {}) do
         Patcher.apply(name)
@@ -5163,24 +5029,11 @@ end
 -- 12. Hooks：LuaLS 插件入口与诊断/补丁挂载
 -- ============================================================================
 
----OnSetText 钩子：把 DSL 类的原始文本改写为等价 Lua，并注入类型注解。
----@param uri string
----@param text string
----@return diff[]?
-function OnSetText(uri, text)
-    return Generator.rewrite(uri, text)
-end
-
----OnTransformAst 钩子：为原始 DSL 方法体注入 self/参数绑定。
----@param uri string
----@param ast table
----@return table
-function OnTransformAst(uri, ast)
-    return AstBridge.transform(uri, ast)
-end
-
 Diagnostics.setup()
 Patcher.run(ENABLE_PATCHES)
+
+OnSetText = Generator.rewrite
+OnTransformAst = AstBridge.transform
 
 -- 纯解析模块导出：LuaLS 忽略插件返回值，scripts/test.lua 的 unit 套件借此直接测试词法与解析逻辑。
 ---@class SimpleClassPlugin.TestExports
