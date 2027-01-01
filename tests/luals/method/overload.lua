@@ -1,5 +1,5 @@
 -- overload 签名分派测试
--- 经过 patches/overload_dispatch 后，应该分派成更具体的类型而不是联合类型
+-- 经过内联 overload_dispatch 补丁后，应该分派成更具体的类型而不是联合类型
 local sc = require "simpleclass"
 
 class "OverloadBase_7c8a" {}

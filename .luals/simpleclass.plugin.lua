@@ -15,13 +15,6 @@ local ok_define, define = prequire 'proto.define'
 local ok_diag,   diag   = prequire 'proto.diagnostic'
 local ok_config, config = prequire 'config'
 
--- 需要应用的补丁
----@type string[]
-local ENABLE_PATCHES = {
-    'overload_dispatch';
-    'for_call_operator';
-}
-
 ---@enum (key) metakey Lua 元表键名
 local OP_FROM_META = {
     __add = 'add', __sub = 'sub', __mul = 'mul', __div = 'div', __mod = 'mod',
@@ -180,6 +173,15 @@ local CONTINUATION_SYMBOLS = {
 ---@field kind? SimpleClassPlugin.MethodKind
 ---@field operatorName? string
 
+---@class SimpleClassPlugin.AstParamHint
+---@field type string
+---@field bindClass? string
+
+---@class SimpleClassPlugin.AstMethodHints
+---@field generic? string
+---@field params table<string, SimpleClassPlugin.AstParamHint>
+---@field createdReceiver? string
+
 ---@class SimpleClassPlugin.OverrideMethod
 ---@field name string
 ---@field isMeta boolean
@@ -233,12 +235,6 @@ local CONTINUATION_SYMBOLS = {
 ---@alias SimpleClassPlugin.FileStatus 'Any'|'Opened'|'None'
 ---@alias SimpleClassPlugin.DiagnosticCallback fun(diag: SimpleClassPlugin.Diagnostic)
 ---@alias SimpleClassPlugin.DiagnosticHandler fun(uri: string, callback: SimpleClassPlugin.DiagnosticCallback)
-
----@class LLSPatch
----@field vm any
----@field guide any
----@field t_require fun(vt_list: any[]): boolean
-
 
 -- 插件级状态：跨阶段、跨文件记录工作区信息。
 ---@type SimpleClassPlugin.StateStore
@@ -3036,6 +3032,46 @@ function Analyzer.inferredParamTypes(method, fieldTypes, classmeta, allmeta)
     return inferred
 end
 
+---为 AST 自注入计算方法所需的虚拟注解计划；不接触或修改 AST。
+---@param classmeta SimpleClassPlugin.ClassMeta?
+---@param classname string
+---@param methodname string
+---@param allmeta table<string, SimpleClassPlugin.ClassMeta>?
+---@return SimpleClassPlugin.AstMethodHints?
+function Analyzer.astMethodHints(classmeta, classname, methodname, allmeta)
+    if not classmeta then return end
+    local memberName, accessor = Syntax.splitAccessor(methodname)
+    local property = classmeta.properties[memberName]
+    local propertyMethod = accessor and property and property[accessor == 'get' and 'getter' or 'setter'] or nil
+    local regularMethod = not accessor and classmeta.methods[memberName] or nil
+    local method = propertyMethod or regularMethod
+    if not method then return end
+
+    local instanceType = classmeta.genericInstanceType
+    local methodInfo = Analyzer.methodInfo(method, classname, instanceType)
+    local inferred = Analyzer.inferredParamTypes(method, classmeta.fieldTypes, classmeta, allmeta)
+    local receiverType = methodInfo.receiverType
+    local receiverName = receiverType and DocTags.firstParamName(method.params)
+
+    local params = {} ---@type table<string, SimpleClassPlugin.AstParamHint>
+    if receiverType and receiverName then
+        params[receiverName] = { type = receiverType, bindClass = receiverType }
+    end
+    for name, typ in pairs(inferred) do
+        if not params[name] then
+            params[name] = { type = typ }
+        end
+    end
+
+    return {
+        params = params,
+        generic = #classmeta.genericNames > 0 and method.kind ~= 'static' and method.kind ~= 'class'
+            and DocTags.genericSpecListText(classmeta.genericSpecs) or nil,
+        createdReceiver = methodInfo.ownerType == classname .. '.class' and methodInfo.receiverName
+            and methodInfo.receiverName or nil,
+    }
+end
+
 ---@param method SimpleClassPlugin.Method
 ---@param fieldTypes table<string, string>
 ---@param classmeta SimpleClassPlugin.ClassMeta?
@@ -3590,10 +3626,6 @@ function Emitter.rewriteNewSourceDocs(diffs, text, className, returnType, braceS
     end
 end
 
--- ============================================================================
--- 8. Generator：类/接口输出与文本重写主流程
--- ============================================================================
-local Generator = {}
 
 ---输出接口对应的虚拟类型声明。
 ---@param block SimpleClassPlugin.InterfaceBlock
@@ -4153,103 +4185,11 @@ function Emitter.emitClass(uri, text, block, build, allmeta, diffs)
     Emitter.emitSuperStubs(diffs, text, block, build)
 end
 
----解析整份文本并返回 LuaLS 差分列表。
----@param uri string
----@param text string
----@return diff[]?
-function Generator.rewrite(uri, text)
-    -- A file may lose its last DSL declaration during reload. Clear the
-    -- per-file caches before the early return so old diagnostics cannot leak.
-    State.implPos[uri] = {}
-    State.overridePos[uri] = {}
-    State.classMeta[uri] = {}
-    local hasClass = Lexer.findDslKeyword(text, 1, 'class')
-    local hasInterface = Lexer.findDslKeyword(text, 1, 'interface')
-    if not hasClass and not hasInterface then
-        return
-    end
-    local diffs = {}
-    local aliasNames = Syntax.findAliasNames(text)
-
-    local pos = 1
-    local n = #text
-    while pos <= n do
-        local nextClass = Lexer.findDslKeyword(text, pos, 'class')
-        local nextInterface = Lexer.findDslKeyword(text, pos, 'interface')
-        local nextPos, isInterface
-        if nextClass and (not nextInterface or nextClass < nextInterface) then
-            nextPos, isInterface = nextClass, false
-        elseif nextInterface then
-            nextPos, isInterface = nextInterface, true
-        else
-            break
-        end
-
-        if isInterface then
-            local block = Syntax.parseInterfaceBlock(text, nextPos)
-            if not block then
-                pos = nextPos + 9
-            else
-                Emitter.emitInterface(block, diffs)
-                pos = block.finish + 1
-            end
-        else
-            local block = Syntax.parseClassBlock(text, nextPos)
-            if not block then
-                pos = nextPos + 5
-            else
-                local className = block.className
-                local implementsList = block.implementsList
-                local classStart = block.startPos
-                local classEnd = block.finish
-                local body = block.body
-                local impKwStart = block.implementsKwStart
-                local impFin = block.implementsFinish
-                if not Syntax.classResultIsRhs(text, classStart) then
-                    diffs[#diffs + 1] = {
-                        start = classStart,
-                        finish = classStart - 1,
-                        text = className .. ' = ',
-                    }
-                end
-                local parsed = Syntax.parseMethods(body, aliasNames)
-                local build = Analyzer.buildClassMeta(block, parsed, State.classMeta[uri])
-                if build.overrideRecord then
-                    State.overridePos[uri][className] = build.overrideRecord
-                end
-                Emitter.emitClass(uri, text, block, build, State.classMeta[uri], diffs)
-                if #implementsList > 0 and impKwStart and impFin then
-                    State.implPos[uri][className] = { start = impKwStart, finish = impFin }
-                end
-                pos = classEnd + 1
-            end
-        end
-    end
-
-    local allmeta = State.classMeta[uri]
-    local classCount = 0
-    for _ in pairs(allmeta) do classCount = classCount + 1 end
-    for _ = 1, classCount do
-        for _, classmeta in pairs(allmeta) do
-            local parent = classmeta.parent and allmeta[classmeta.parent]
-            if parent then
-                for name, typ in pairs(parent.fieldTypes) do
-                    if not classmeta.fieldTypes[name] then
-                        classmeta.fieldTypes[name] = typ
-                    end
-                end
-            end
-        end
-    end
-
-    if #diffs == 0 then return nil end
-    return diffs
-end
-
 -- ============================================================================
 -- 9. AstBridge：LuaLS AST 自注入
 -- ============================================================================
 local AstBridge = {}
+
 ---@param ast table
 ---@param src table
 ---@param t string
@@ -4257,7 +4197,7 @@ local AstBridge = {}
 ---@param pos integer
 ---@param group? table[]
 ---@return table?
-function AstBridge.addDoc(ast, src, t, value, pos, group)
+local function addDoc(ast, src, t, value, pos, group)
     local doc = luadoc.buildAndBindDoc(ast, src, {
         type    = 'comment.short',
         start   = pos,
@@ -4271,160 +4211,21 @@ function AstBridge.addDoc(ast, src, t, value, pos, group)
     return doc
 end
 
----@param ast table
----@param param table?
----@param classname string?
-function AstBridge.bindClassToParam(ast, param, classname)
-    if not param or not classname then
-        return
-    end
-    local doc = AstBridge.addDoc(ast, param, 'class', classname, param.start - 1)
-    if not doc then
-        return
-    end
-    param.bindDocs = param.bindDocs or {}
-    param.bindDocs[#param.bindDocs + 1] = doc
-    doc.bindSource = param
-end
-
----@param value table?
----@return table?
-function AstBridge.unwrapAssignedValue(value)
-    while value and value.type == 'select' do
-        value = value.vararg
-    end
-    return value
-end
-
----@param ast table
----@param source table?
----@param classname string?
-function AstBridge.bindCreatedInstance(ast, source, classname)
-    if not source or source.type ~= 'local' or not classname
-    or guide.isParam(source) then
-        return
-    end
-    local value = AstBridge.unwrapAssignedValue(source.value)
-    if not value or value.type ~= 'call' then
-        return
-    end
-    local callee = value.node
-    if not callee or callee.type ~= 'getmethod'
-    or guide.getKeyName(callee) ~= 'new' then
-        return
-    end
-    AstBridge.addDoc(ast, source, 'class', classname, source.start - 1)
-end
-
----@param outerCall table?
+---@param callNode table?
 ---@return string?
-function AstBridge.getClassName(outerCall)
-    local callee = outerCall and outerCall.node
+local function getClassNameFromAst(callNode)
+    local callee = callNode and callNode.node
     while callee do
         if callee.type == 'call' then
-            -- class 既可以是全局（全局导入），也可能是手动 `local class = ...` 的局部变量（非全局导入）。
-            -- README 约定非全局导入须使函数名与全局导入一致，故这里对 getglobal/getlocal 名 'class' 一并识别。
             if callee.node
             and (callee.node.type == 'getglobal' or callee.node.type == 'getlocal')
             and guide.getKeyName(callee.node) == 'class' then
                 local nameNode = callee.args and callee.args[1]
-                if nameNode and nameNode.type == 'string' then
-                    return guide.getLiteral(nameNode)
-                end
-                return nil
+                return nameNode and nameNode.type == 'string' and guide.getLiteral(nameNode) or nil
             end
-            callee = callee.node
-        elseif callee.type == 'getmethod' then
             callee = callee.node
         else
-            callee = nil
-        end
-    end
-    return nil
-end
-
----@param ast table
----@param uri string
----@param classname string
----@param tableNode table?
----@param classmeta SimpleClassPlugin.ClassMeta?
-function AstBridge.injectParams(ast, uri, classname, tableNode, classmeta)
-    if not tableNode or tableNode.type ~= 'table' then
-        return
-    end
-    for i = 1, #tableNode do
-        local field = tableNode[i]
-        local value = field and field.value
-        if value and value.type == 'function' and value.args then
-            local tableKey = guide.getKeyName(field)
-            local methodName ---@type string?
-            local accessor ---@type 'get'|'set'|nil
-            if type(tableKey) == 'string' then
-                methodName, accessor = Syntax.splitAccessor(tableKey)
-            end
-            local method
-            if classmeta and methodName then
-                if accessor then
-                    local property = classmeta.properties[methodName]
-                    local methodKind = accessor == 'get' and 'getter' or 'setter'
-                    method = property and property[methodKind]
-                else
-                    method = classmeta.methods[methodName]
-                end
-            end
-            if method and classmeta then
-                local hasClassGenerics = classmeta.genericNames and #classmeta.genericNames > 0
-                local instanceType = classname
-                if hasClassGenerics then
-                    instanceType = classname .. '<' .. table.concat(classmeta.genericNames, ', ') .. '>'
-                end
-                local docGroup
-                if hasClassGenerics and method.kind ~= 'static' and method.kind ~= 'class' then
-                    docGroup = {}
-                    AstBridge.addDoc(ast, value, 'generic',
-                        DocTags.genericSpecListText(classmeta.genericSpecs),
-                        value.start - 1, docGroup)
-                end
-                local methodInfo = Analyzer.methodInfo(method, classname, instanceType)
-                local receiverType = methodInfo.receiverType
-                local receiverName = receiverType and DocTags.firstParamName(method.params) or nil
-                local inferred = Analyzer.inferredParamTypes(
-                    method,
-                    classmeta.fieldTypes,
-                    classmeta,
-                    State.classMeta[uri]
-                )
-                for j = 1, #value.args do
-                    local p = value.args[j]
-                    local key = guide.getKeyName(p)
-                    if receiverType and key == receiverName then
-                        AstBridge.addDoc(ast, value, 'param',
-                            ('%s %s'):format(receiverName, receiverType), p.start - 1, docGroup)
-                        AstBridge.bindClassToParam(ast, p, receiverType)
-                    end
-                    local typ = key and inferred[key]
-                    if typ then
-                        AstBridge.addDoc(ast, value, 'param',
-                            ('%s %s'):format(key, typ), p.start - 1, docGroup)
-                    end
-                end
-                if methodInfo.ownerType == classname .. '.class'
-                and methodInfo.receiverName then
-                    ---@param source table
-                    local function bindCreated(source)
-                        if source.type ~= 'local' then
-                            return
-                        end
-                        local object = AstBridge.unwrapAssignedValue(source.value)
-                        local callee = object and object.type == 'call' and object.node
-                        local receiver = callee and callee.type == 'getmethod' and callee.node
-                        if receiver and guide.getKeyName(receiver) == methodInfo.receiverName then
-                            AstBridge.bindCreatedInstance(ast, source, classname)
-                        end
-                    end
-                    guide.eachSource(value, bindCreated)
-                end
-            end
+            callee = callee.type == 'getmethod' and callee.node or nil
         end
     end
 end
@@ -4456,52 +4257,6 @@ function AstBridge.vmFieldNames(set)
     return names
 end
 
----@param uri string
----@param ast table
----@return table
-function AstBridge.transform(uri, ast)
-    if not (ok_luadoc and ok_guide and type(ast) == 'table' and ast.type == 'main') then
-        return ast
-    end
-    guide.eachSource(ast, function(node)
-        if node.type ~= 'call' or not node.args then return end
-        local classname = AstBridge.getClassName(node)
-        if not classname then return end
-
-        local classmeta = State.classMeta[uri] and State.classMeta[uri][classname]
-        if classmeta and classmeta.parent and ok_vm then
-            local parent = vm.getGlobal('type', classmeta.parent)
-            if parent then
-                for _, set in ipairs(AstBridge.docClassSets(parent, uri)) do
-                    for _, field in ipairs(vm.getFields(set)) do
-                        local name = vm.getKeyName(field)
-                        if name and not classmeta.fieldTypes[name] then
-                            local okInfer, infer = pcall(vm.getInfer, field)
-                            if okInfer and infer then
-                                local okView, typ = pcall(infer.view, infer, uri)
-                                if okView and typ and typ ~= 'unknown' then
-                                    classmeta.fieldTypes[name] = typ
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        for _, a in ipairs(node.args) do
-            if a.type == 'table' then
-                AstBridge.injectParams(
-                    ast,
-                    uri,
-                    classname,
-                    a,
-                    classmeta
-                )
-            end
-        end
-    end)
-    return ast
-end
 
 -- ============================================================================
 -- 10. Diagnostics：自定义诊断器
@@ -4523,23 +4278,6 @@ local function newDiagnostic(name, severity, status, handler)
         handler  = handler,
     }
 end
-
-local function setDiagnostics()
-    if not (ok_files and ok_define and ok_diag and ok_vm and ok_guide) then
-        return
-    end
-    for name, ctx in pairs(Diagnostics) do
-        local handler = ctx.handler
-        ctx.handler = nil
-        diag.register { name } (ctx)
-        define.DiagnosticDefaultSeverity[name] = ctx.severity
-        define.DiagnosticDefaultNeededFileStatus[name] = ctx.status
-        package.loaded['core.diagnostics.' .. name] = handler or nil
-    end
-    ---清除 LuaLS 诊断注册缓存，强制下次重建。
-    diag._diagAndErrNames = nil
-end
-
 
 local function getCanonicalVariableName(source, uri)
     local module = vm.getGlobal('type', 'simpleclass')
@@ -4623,8 +4361,6 @@ newDiagnostic('missing-implements', 'Error', 'Any', function(uri, callback)
                     local ownG = vm.getGlobal('type', selfName .. '.__own')
                     local ownDef = ownG and AstBridge.docClassSets(ownG, uri)[1]
                     if ownDef then
-                        -- 类实现成员集合（X.__own 不含接口，展开即类自己写的）
-                        local clsFields = AstBridge.vmFieldNames(ownDef)
                         local clsMetaFields = {}
                         local classGlobal = vm.getGlobal('type', selfName .. '.class')
                         if classGlobal then
@@ -4637,6 +4373,8 @@ newDiagnostic('missing-implements', 'Error', 'Any', function(uri, callback)
                             end
                         end
 
+                        -- 类实现成员集合（X.__own 不含接口，展开即类自己写的）
+                        local clsFields = AstBridge.vmFieldNames(ownDef)
                         -- 接口要求成员：extends[2..] 都是接口，读其 ---@field
                         local missing = {}
                         local required = {}
@@ -4845,119 +4583,613 @@ end)
 
 
 -- ============================================================================
--- 11. Patcher：LuaLS VM 补丁加载
+-- 11. VM Patches：LuaLS v3.19 内部行为补丁（内联）
 -- ============================================================================
--- 可选补丁器：依赖 LuaLS VM 内部结构，按补丁名逐个动态加载 patches/ 下的文件。
-local Patcher = {}
-
----@class SimpleClassPlugin.PatchState
----@field [string] table|false|nil
-
----@alias SimpleClassPlugin.PatchContext LLSPatch
-
----@return string?
-local function resolvePatchDir()
-    local src = debug and debug.getinfo(1, 'S').source
-    local dir = src and src:match('^@?(.*)[/\\][^/\\]+$')
-    return dir and (dir .. '/patches/') or nil
-end
-
-local patchDir = resolvePatchDir()
-local patchContext = nil ---@type SimpleClassPlugin.PatchContext?
-local patchState = nil ---@type SimpleClassPlugin.PatchState?
-
----初始化补丁上下文（vm/guide 可用时）。
----@return SimpleClassPlugin.PatchContext?
-function Patcher.context()
-    if patchContext or not patchDir or not ok_vm or not ok_guide then
-        return patchContext
-    end
-    ---声明补丁的类型要求：成对传入值与期望的 Lua 类型。
-    ---@param vt_list any[]
-    ---@return boolean
-    local function t_require(vt_list)
-        if not vt_list or #vt_list == 0 then
-            return true
-        end
-        for i = 1, #vt_list, 2 do
-            local v = vt_list[i]
-            local t = vt_list[i + 1]
-            if type(v) ~= t then
-                return false
-            end
-        end
-        return true
-    end
-
-    local M = { ---@type SimpleClassPlugin.PatchContext
-        vm = vm,
-        guide = guide,
-        t_require = t_require,
-    }
-    patchContext = M
-    return patchContext
-end
-
----应用一个补丁；已成功应用时幂等跳过。
----@param name string
----@return boolean
-function Patcher.apply(name)
-    if type(name) ~= 'string' or name == '' then
-        print(("Invalid patch name '%s'"):format(name))
-        return false
-    end
-    local ctx = Patcher.context()
-    if not ctx or not patchDir then return false end
+-- 目标版本是 LuaLS v3.19 全系列：@overload 分派与泛型 for 的 callable 迭代器
+-- 推导都需要以下补丁；已修复这些问题的 v4 不再提供插件系统。
+if ok_vm and ok_guide then
+    local patchState = vm.__simpleclass_patcher_state
     if not patchState then
-        patchState = vm.__simpleclass_patcher_state or {}
+        patchState = {}
         vm.__simpleclass_patcher_state = patchState
     end
-    if patchState[name] then return true end
 
-    local patch, err1 = loadfile(patchDir .. name .. '.lua', 'bt', _ENV)
-    if not patch then
-        patchState[name] = false
-        print(("Failed to load patch '%s': %s."):format(name, err1))
-        return false
+    -- ---- overload_dispatch：让更具体的 @overload 签名优先 ----
+    if not patchState.overload_dispatch then
+        if type(vm.getExactMatchedFunctions) == 'function'
+            and type(vm.canCastType) == 'function'
+            and type(vm.isSubType) == 'function' then
+            local originalGetExactMatchedFunctions = vm.getExactMatchedFunctions
+
+            ---@param node table?
+            ---@return boolean
+            local function isBroadNode(node)
+                if not node then
+                    return false
+                end
+                for item in node:eachObject() do
+                    local name = vm.getNodeName(item)
+                    if name == 'any' or name == 'unknown' then
+                        return true
+                    end
+                end
+                return false
+            end
+
+            ---@param func table
+            ---@return table<string, any>
+            local function getGenericBounds(func)
+                local bounds = {}
+                for _, doc in ipairs(func.bindDocs or {}) do
+                    if doc.type == 'doc.generic' then
+                        for _, generic in ipairs(doc.generics or {}) do
+                            local name = generic.generic and generic.generic[1]
+                            if name then
+                                bounds[name] = generic.extends and vm.compileNode(generic.extends)
+                            end
+                        end
+                    end
+                end
+                return bounds
+            end
+
+            ---@param func table
+            ---@param param table
+            ---@return table? node
+            ---@return boolean genericBroad
+            local function getEffectiveParameter(func, param)
+                local node = vm.compileNode(param)
+                if not node then
+                    return nil, false
+                end
+                local bounds = getGenericBounds(func)
+                for item in node:eachObject() do
+                    if item.type == 'doc.generic.name' or item.type == 'generic' then
+                        local bound = bounds[item[1]]
+                        if bound then
+                            return bound, false
+                        end
+                        -- An unconstrained generic is equivalent to any for matching.
+                        return nil, true
+                    end
+                end
+                return node, false
+            end
+
+            ---@param node table?
+            ---@return boolean
+            local function isUnresolvedGenericNode(node)
+                if not node then
+                    return false
+                end
+                for item in node:eachObject() do
+                    if item.type == 'doc.generic.name'
+                        or item.type == 'generic'
+                    then
+                        return true
+                    end
+                end
+                return false
+            end
+
+            ---@param uri string
+            ---@param func table
+            ---@param args table[]?
+            ---@return boolean
+            local function isFunctionMatched(uri, func, args)
+                for i, arg in ipairs(args or {}) do
+                    local parameter = func.args and func.args[i]
+                    if not parameter then
+                        return false
+                    end
+                    local paramNode, genericBroad = getEffectiveParameter(func, parameter)
+                    if not genericBroad and not vm.canCastType(uri, paramNode, vm.compileNode(arg))
+                    then
+                        return false
+                    end
+                end
+                return true
+            end
+
+            ---@param func table
+            ---@param index integer
+            ---@return table?
+            local function getParameterInfo(func, index)
+                local parameter = func.args and func.args[index]
+                if not parameter then
+                    return nil
+                end
+
+                local node, genericBroad = getEffectiveParameter(func, parameter)
+                local literals, literalCount = vm.getLiterals(node)
+                return {
+                    node = node,
+                    broad = genericBroad or isBroadNode(node),
+                    literals = literals,
+                    literalCount = literalCount,
+                }
+            end
+
+            ---@param arg table
+            ---@return table
+            local function getArgumentInfo(arg)
+                local node = vm.compileNode(arg)
+                local literals, literalCount = vm.getLiterals(node)
+                return {
+                    node = node,
+                    broad = isBroadNode(node),
+                    literals = literals,
+                    literalCount = literalCount,
+                }
+            end
+
+            ---@param arg table
+            ---@param parameter table
+            ---@return boolean
+            local function hasLiteralMatch(arg, parameter)
+                if not arg.literals or not parameter.literals then
+                    return false
+                end
+                for literal in pairs(arg.literals) do
+                    if parameter.literals[literal] then
+                        return true
+                    end
+                end
+                return false
+            end
+
+            -- Compare two parameter types for one actual argument.
+            -- Returns 1 when first is more precise, -1 when second is more precise,
+            -- and 0 when the relationship is unknown or equivalent.
+            ---@param uri string
+            ---@param arg table
+            ---@param first table
+            ---@param second table
+            ---@return integer
+            local function compareParameter(uri, arg, first, second)
+                if first.broad ~= second.broad then
+                    return first.broad and -1 or 1
+                end
+                if first.broad then
+                    return 0
+                end
+
+                local firstLiteral = hasLiteralMatch(arg, first)
+                local secondLiteral = hasLiteralMatch(arg, second)
+                if firstLiteral ~= secondLiteral then
+                    return firstLiteral and 1 or -1
+                end
+                if firstLiteral and secondLiteral
+                    and first.literalCount ~= second.literalCount
+                then
+                    return first.literalCount < second.literalCount and 1 or -1
+                end
+
+                local firstExact = vm.isSubType(uri, arg.node, first.node) == true
+                    and vm.isSubType(uri, first.node, arg.node) == true
+                local secondExact = vm.isSubType(uri, arg.node, second.node) == true
+                    and vm.isSubType(uri, second.node, arg.node) == true
+                if firstExact ~= secondExact then
+                    return firstExact and 1 or -1
+                end
+
+                local firstToSecond = vm.isSubType(uri, first.node, second.node)
+                local secondToFirst = vm.isSubType(uri, second.node, first.node)
+                if firstToSecond == true and secondToFirst ~= true then
+                    return 1
+                end
+                if secondToFirst == true and firstToSecond ~= true then
+                    return -1
+                end
+                return 0
+            end
+
+            ---@param uri string
+            ---@param first table
+            ---@param second table
+            ---@param args table[]
+            ---@return boolean
+            local function isMoreSpecific(uri, first, second, args)
+                local better = false
+                for i, arg in ipairs(args) do
+                    local firstParameter = getParameterInfo(first, i)
+                    local secondParameter = getParameterInfo(second, i)
+                    if not firstParameter or not secondParameter then
+                        return false
+                    end
+
+                    local relation = compareParameter(uri, arg, firstParameter, secondParameter)
+                    if relation < 0 then
+                        return false
+                    elseif relation > 0 then
+                        better = true
+                    end
+                end
+                return better
+            end
+
+            ---@param func table
+            ---@param args table[]?
+            ---@return table[]?
+            local function patchedGetExactMatchedFunctions(func, args)
+                local matches = originalGetExactMatchedFunctions(func, args)
+                if not matches or #matches < 2 then
+                    return matches
+                end
+
+                local uri = guide.getUri(func)
+
+                -- An unresolved generic argument is not specific enough to choose a signature.
+                for _, arg in ipairs(args or {}) do
+                    if isUnresolvedGenericNode(vm.compileNode(arg)) then
+                        return matches
+                    end
+                end
+
+                local argumentInfo = {}
+                for i, arg in ipairs(args or {}) do
+                    argumentInfo[i] = getArgumentInfo(arg)
+                    -- A broad actual value cannot select one overload safely.
+                    if argumentInfo[i].broad then
+                        return matches
+                    end
+                end
+
+                local matched = {}
+                for _, candidate in ipairs(matches) do
+                    if isFunctionMatched(uri, candidate, args) then
+                        matched[#matched + 1] = candidate
+                    end
+                end
+                if #matched < 2 then
+                    return #matched > 0 and matched or matches
+                end
+
+                local dominated = {}
+                for i, candidate in ipairs(matched) do
+                    for j, other in ipairs(matched) do
+                        if i ~= j and isMoreSpecific(uri, other, candidate, argumentInfo) then
+                            dominated[i] = true
+                            break
+                        end
+                    end
+                end
+
+                local selected = {}
+                for i, candidate in ipairs(matched) do
+                    if not dominated[i] then
+                        selected[#selected + 1] = candidate
+                    end
+                end
+                return #selected > 0 and selected or matched
+            end
+
+            vm.getExactMatchedFunctions = patchedGetExactMatchedFunctions
+            patchState.overload_dispatch = true
+        else
+            print("Failed to apply patch 'overload_dispatch': type mismatch in required functions.")
+        end
     end
 
-    patchState[name] = {}
-    local do_ok, pt_ok, err2 = pcall(patch, ctx, patchState[name])
-    if not do_ok or not pt_ok then
-        patchState[name] = false
-        print(("Failed to apply patch '%s': %s."):format(name, pt_ok or err2))
-        return false
-    end
-    return true
-end
+    -- ---- for_call_operator：泛型 for 的 callable 迭代器推导 ----
+    if not patchState.for_call_operator then
+        if type(vm.compileNode) == 'function'
+            and type(vm.runOperator) == 'function'
+            and type(vm.getNode) == 'function'
+            and type(vm.setNode) == 'function'
+            and type(vm.removeNode) == 'function' then
+            local originalCompileNode = vm.compileNode
 
----按顺序应用一组补丁。
----@param names string[]
-function Patcher.run(names)
-    for _, name in ipairs(names or {}) do
-        Patcher.apply(name)
+            ---source 是否为泛型 for 的控制变量。是则返回其所在的 `in` 节点。
+            ---用 keys 做同一性判定，把 explist（同为 in 节点的子节点）排除在外，
+            ---避免 runOperator 内部递归回自身。
+            ---@param source table
+            ---@return table?
+            local function getForInNode(source)
+                local parent = source.parent
+                if not parent or parent.type ~= 'in' or not parent.keys then
+                    return nil
+                end
+                for i = 1, #parent.keys do
+                    if parent.keys[i] == source then
+                        return parent
+                    end
+                end
+                return nil
+            end
+
+            ---节点中是否含有内建的 unknown 类型
+            ---@param node table?
+            ---@return boolean
+            local function hasUnknown(node)
+                if not node then
+                    return false
+                end
+                for obj in node:eachObject() do
+                    if obj.type == 'global' and obj.cate == 'type'
+                    and obj.name == 'unknown' then
+                        return true
+                    end
+                end
+                return false
+            end
+
+            ---迭代器若是调用表达式，可能被 vm.selectNode 注入的 unknown 污染了共享的
+            ---call.return 缓存。此处只清掉被污染的那一项，让该调用干净重编，还原迭代器
+            ---值的真实类型。仅在确实含 unknown 时动手，避免无谓改动。
+            ---@param iterExp table
+            ---@return boolean cleaned
+            local function cleanPollutedCall(iterExp)
+                if iterExp.type ~= 'call' then
+                    return false
+                end
+                local callee = iterExp.node
+                if not callee then
+                    return false
+                end
+                local callReturns = callee._callReturns
+                local slot = callReturns and callReturns[1]
+                if not slot or not hasUnknown(vm.getNode(slot)) then
+                    return false
+                end
+                callReturns[1] = nil
+                vm.removeNode(iterExp)
+                vm.compileNode(iterExp)
+                return true
+            end
+
+            ---用迭代器的 call 运算符结果补齐控制变量类型
+            ---@param source table
+            ---@return boolean applied
+            local function applyCallOperator(source)
+                local parent = getForInNode(source)
+                if not parent then
+                    return false
+                end
+                local exps = parent.exps
+                local iterExp = exps and exps[1]
+                if not iterExp then
+                    return false
+                end
+
+                local opNode = vm.runOperator('call', iterExp)
+                if not opNode or not opNode:isTyped() then
+                    -- 迭代器值被 unknown 短路时，清掉污染后重试
+                    if cleanPollutedCall(iterExp) then
+                        opNode = vm.runOperator('call', iterExp)
+                    end
+                end
+                if not opNode or not opNode:isTyped() then
+                    return false
+                end
+                -- 剥离可空性：泛型 for 里 nil 是循环停止信号，不应出现在循环变量类型上
+                -- （与 compileForVars 的 getReturn(...):removeOptional() 行为一致）
+                local bound = opNode:copy()
+                bound:removeOptional()
+                vm.setNode(source, bound)
+                return true
+            end
+
+            ---@param source table
+            ---@return table?
+            local function patchedCompileNode(source)
+                local node = originalCompileNode(source)
+
+                -- 仅处理泛型 for 控制变量，且默认推导未定型的情况
+                if node and source and source.parent
+                and not node:isTyped()
+                and source.parent.type == 'in' then
+                    -- 依赖 LuaLS 未公开的细节，隔离异常以免波及正常诊断
+                    local ok, applied = pcall(applyCallOperator, source)
+                    if ok and applied then
+                        return vm.getNode(source)
+                    end
+                end
+
+                return node
+            end
+
+            vm.compileNode = patchedCompileNode
+            patchState.for_call_operator = true
+        else
+            print("Failed to apply patch 'for_call_operator': type mismatch in required functions.")
+        end
     end
 end
 
 -- ============================================================================
--- 12. Hooks：LuaLS 插件入口与诊断/补丁挂载
+-- 12. Hooks：LuaLS 插件入口与诊断挂载
 -- ============================================================================
 
-setDiagnostics()
-Patcher.run(ENABLE_PATCHES)
+---[HOOK] 文本改写阶段
+---@param uri string
+---@param text string
+---@return diff[]?
+function OnSetText(uri, text)
+    -- A file may lose its last DSL declaration during reload. Clear the
+    -- per-file caches before the early return so old diagnostics cannot leak.
+    State.implPos[uri] = {}
+    State.classMeta[uri] = {}
+    State.overridePos[uri] = {}
+    if  not Lexer.findDslKeyword(text, 1, 'interface')
+    and not Lexer.findDslKeyword(text, 1, 'class') then return end
 
-OnSetText = Generator.rewrite
-OnTransformAst = AstBridge.transform
+    local aliasNames = Syntax.findAliasNames(text)
+    local diffs = {} ---@type diff[]
+    local pos = 1
+    while pos <= #text do
+        local nextClass = Lexer.findDslKeyword(text, pos, 'class')
+        local nextInterface = Lexer.findDslKeyword(text, pos, 'interface')
+        local nextPos, isInterface
+        if nextClass and (not nextInterface or nextClass < nextInterface) then
+            nextPos, isInterface = nextClass, false
+        elseif nextInterface then
+            nextPos, isInterface = nextInterface, true
+        else
+            break
+        end
 
--- 纯解析模块导出：LuaLS 忽略插件返回值，scripts/test.lua 的 unit 套件借此直接测试词法与解析逻辑。
----@class SimpleClassPlugin.TestExports
----@field lexer table
----@field doctype table
----@field doctags table
----@field body table
----@field syntax table
+        if isInterface then
+            local block = Syntax.parseInterfaceBlock(text, nextPos)
+            if not block then
+                pos = nextPos + 9
+            else
+                Emitter.emitInterface(block, diffs)
+                pos = block.finish + 1
+            end
+        else --> isClass
+            local block = Syntax.parseClassBlock(text, nextPos)
+            if not block then
+                pos = nextPos + 5
+            else
+                local className = block.className
+                local implementsList = block.implementsList
+                local classStart = block.startPos
+                local classEnd = block.finish
+                local body = block.body
+                local impKwStart = block.implementsKwStart
+                local impFin = block.implementsFinish
+                if not Syntax.classResultIsRhs(text, classStart) then
+                    diffs[#diffs + 1] = {
+                        start = classStart,
+                        finish = classStart - 1,
+                        text = className .. ' = ',
+                    }
+                end
+                local parsed = Syntax.parseMethods(body, aliasNames)
+                local build = Analyzer.buildClassMeta(block, parsed, State.classMeta[uri])
+                if build.overrideRecord then
+                    State.overridePos[uri][className] = build.overrideRecord
+                end
+                Emitter.emitClass(uri, text, block, build, State.classMeta[uri], diffs)
+                if #implementsList > 0 and impKwStart and impFin then
+                    State.implPos[uri][className] = { start = impKwStart, finish = impFin }
+                end
+                pos = classEnd + 1
+            end
+        end
+    end
 
----@type SimpleClassPlugin.TestExports
+    local allmeta = State.classMeta[uri]
+    local classCount = 0
+    for _ in pairs(allmeta) do classCount = classCount + 1 end
+    for _ = 1, classCount do
+        for _, classmeta in pairs(allmeta) do
+            local parent = classmeta.parent and allmeta[classmeta.parent]
+            if parent then
+                for name, typ in pairs(parent.fieldTypes) do
+                    if not classmeta.fieldTypes[name] then
+                        classmeta.fieldTypes[name] = typ
+                    end
+                end
+            end
+        end
+    end
+
+    return #diffs > 0 and diffs or nil
+end
+
+---[HOOK] AST生成阶段
+---@param uri string
+---@param ast table
+---@return table
+function OnTransformAst(uri, ast)
+    local allmeta = State.classMeta[uri]
+    if not ok_luadoc or not ok_guide or type(ast) ~= 'table' or ast.type ~= 'main' or not allmeta then return ast end
+
+    guide.eachSource(ast, function(node)
+        if node.type ~= 'call' or not node.args then return end
+        local classname = getClassNameFromAst(node)
+        local classmeta = allmeta[classname or '?']
+        if not classname or not classmeta then return end
+
+        if classmeta.parent and ok_vm then
+            for _, set in ipairs(AstBridge.docClassSets(vm.getGlobal('type', classmeta.parent), uri)) do
+                for _, field in ipairs(vm.getFields(set)) do
+                    local name = vm.getKeyName(field)
+                    if name and type(name) == 'string' and not classmeta.fieldTypes[name] then
+                        local okInfer, infer = pcall(vm.getInfer, field)
+                        if okInfer and infer then
+                            local okView, typ = pcall(infer.view, infer, uri)
+                            if okView and typ and typ ~= 'unknown' then
+                                classmeta.fieldTypes[name] = typ
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, callArg in ipairs(node.args) do
+            if callArg.type == 'table' then
+                for i = 1, #callArg do
+                    local classMember = callArg[i]
+                    local memberValue = classMember and classMember.value
+                    if memberValue and memberValue.type == 'function' and memberValue.args then
+                        local methodName = guide.getKeyName(classMember)
+                        local methodHints = type(methodName) == 'string' and Analyzer.astMethodHints(classmeta, classname, methodName, allmeta)
+                        if methodHints then
+                            local docGroup
+                            if methodHints.generic then
+                                docGroup = {}
+                                addDoc(ast, memberValue, 'generic', methodHints.generic, memberValue.start - 1, docGroup)
+                            end
+                            for _, paramNode in ipairs(memberValue.args) do
+                                local paramName = guide.getKeyName(paramNode)
+                                local paramHint = type(paramName) == 'string' and methodHints.params[paramName]
+                                if paramHint then
+                                    addDoc(ast, memberValue, 'param',
+                                        ('%s %s'):format(paramName, paramHint.type),
+                                        paramNode.start - 1, docGroup)
+                                    if paramHint.bindClass then
+                                        local doc = addDoc(ast, paramNode, 'class', paramHint.bindClass, paramNode.start - 1)
+                                        if doc then
+                                            paramNode.bindDocs = paramNode.bindDocs or {}
+                                            paramNode.bindDocs[#paramNode.bindDocs + 1] = doc
+                                            doc.bindSource = paramNode
+                                        end
+                                    end
+                                end
+                            end
+                            if methodHints.createdReceiver then
+                                guide.eachSource(memberValue, function(source)
+                                    if source.type ~= 'local' or guide.isParam(source) then return end
+                                    local object = source.value
+                                    while object and object.type == 'select' do
+                                        object = object.vararg
+                                    end
+                                    if not object or object.type ~= 'call' then return end
+                                    local callee = object.node
+                                    if not callee or callee.type ~= 'getmethod' or guide.getKeyName(callee) ~= 'new' then return end
+                                    local receiver = callee.node
+                                    if not receiver or guide.getKeyName(receiver) ~= methodHints.createdReceiver then return end
+                                    return addDoc(ast, source, 'class', classname, source.start - 1)
+                                end)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    return ast
+end
+
+---诊断器
+if ok_files and ok_define and ok_diag and ok_vm and ok_guide then
+    for name, ctx in pairs(Diagnostics) do
+        local handler = ctx.handler
+        ctx.handler = nil
+        diag.register { name } (ctx)
+        define.DiagnosticDefaultSeverity[name] = ctx.severity
+        define.DiagnosticDefaultNeededFileStatus[name] = ctx.status
+        package.loaded['core.diagnostics.' .. name] = handler or nil
+    end
+    ---清除 LuaLS 诊断注册缓存，强制下次重建。
+    diag._diagAndErrNames = nil
+end
+
+---@class SimpleClassPlugin
 return {
     lexer = Lexer,
     doctype = DocType,

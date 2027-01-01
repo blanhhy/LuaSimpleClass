@@ -47,8 +47,6 @@ build = {
         conf = {
             ["simpleclass.luals/simpleclass.d.lua"]             = "simpleclass.d.lua",
             ["simpleclass.luals/simpleclass.plugin.lua"]        = ".luals/simpleclass.plugin.lua",
-            ["simpleclass.luals/patches/overload_dispatch.lua"] = ".luals/patches/overload_dispatch.lua",
-            ["simpleclass.luals/patches/for_call_operator.lua"] = ".luals/patches/for_call_operator.lua",
         },
     },
 }
