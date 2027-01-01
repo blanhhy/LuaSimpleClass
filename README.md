@@ -334,20 +334,6 @@ luarocks show --rock-dir simpleclass
 }
 ```
 
-> 注意：`runtime.plugin` 是 LuaLS 插件路径，不是 LuaRocks 的 Lua 模块路径；升级 `simpleclass` 后重新执行 `luarocks show --rock-dir simpleclass` 即可获取新路径。
-
-也提供了可选的补丁脚本，用于增强插件能力
-
-> 注意：补丁会 hook LuaLS 内部行为，可能影响正常功能且跨版本不稳定
-
-如果要应用补丁，需要也复制对应的补丁文件，并保持目录结构一致
-
-```
-[DIR]
-├── simpleclass.plugin.lua # 核心插件
-└── patches/               # 补丁脚本目录
-```
-
 自动类型声明：
 
 - 识别 DSL 语法自动生成静态类型注解，无需手动标注类型
@@ -364,18 +350,19 @@ luarocks show --rock-dir simpleclass
 
 - `@override` 作成为有效注解，用于检查父类上是否实际有该方法，提供 Warning 诊断
 - 定义类时如果实现了接口，LS 自动检查类是否实现了接口要求的方法，提供 Error 诊断
-- 【补丁】增强 `@overload` 签名分派，具体类型、子类型优先，阻止范围包含的联合类型
+- 增强 `@overload` 签名分派，具体类型、子类型优先，阻止范围包含的联合类型
 
 更多功能等待发现
 
-> Warning:\
-> 静态推导依赖于 LuaSimpleClass DSL
->
-> 如果非全局导入，则需要在每个文件中手动 `local` 所用到的模块接口，使得函数名与全局导入时匹配
+> [!Note]
+> 保持 DSL：如果非全局导入，需要在每个文件中手动 `local` 所用到的模块接口，使得函数名与全局导入时匹配
 >
 > ```lua
 > local class, super = sc.class, sc.super -- etc.
 > ```
+
+> [!Warning]
+> 为了最佳兼容性，推荐使用 LuaLS 的 3.19 版本，更低的版本缺少一些功能。目前不支持 V4
 
 ## 配置项
 

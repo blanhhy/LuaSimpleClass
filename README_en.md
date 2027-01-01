@@ -5,9 +5,7 @@
 
 # Lua Simple Class
 
-Possibly the first Lua class library with modern syntax that doesn't interfere with—but rather enhances—static analysis tools.
-
-Offered as a lightweight version of [Luaclass](https://github.com/blanhhy/luaclass), it simplifies runtime behavior while retaining core OOP capabilities.
+SimpleClass is a simple, general-purpose, high-performance, and LSP-friendly Lua OOP framework.
 
 ## Installation
 
@@ -338,18 +336,6 @@ Note the output path as `<rock-dir>`, then configure:
 
 > Note: `runtime.plugin` refers to the LuaLS plugin path, not the LuaRocks Lua module path; after upgrading `simpleclass`, simply run `luarocks show --rock-dir simpleclass` again to retrieve the new path.
 
-An optional patch script is also provided to enhance the plugin's capabilities.
-
-> Note: Patches hook into LuaLS's internal behavior and may affect normal functionality; they are also unstable across versions.
-
-To apply patches, you must also copy the corresponding patch files and maintain the same directory structure.
-
-```
-[DIR]
-├── simpleclass.plugin.lua # Core plugin
-└── patches/               # Patch script directory
-```
-
 Automatic Type Declaration:
 
 - Recognizes DSL syntax to automatically generate static type annotations, eliminating the need for manual type annotation
@@ -366,17 +352,19 @@ Static Type Checking:
 
 - `@override` is treated as a valid annotation; it checks whether the method actually exists in the superclass and issues a warning
 - When defining a class that implements an interface, LS automatically checks whether the class implements the required methods of the interface and issues an error
-- [Patch] Enhanced `@overload` signature dispatch: specific types and subtypes take precedence, and union types within the scope are excluded
+- Enhanced `@overload` signature dispatch: specific types and subtypes take precedence, and union types within the scope are excluded
 
 More features await discovery
 
-> Warning:
-> Static inference relies on the LuaSimpleClass DSL.
+> [!Note]
+> Keep DSL: If using local imports, you must manually `local` the required module interfaces in each file so that the function names match those used with global imports.
 >
-> If you are not using global imports, you must manually `local` the module interfaces used in each file to ensure function names match those in the global import.
 > ```lua
 > local class, super = sc.class, sc.super -- etc.
 > ```
+
+> [!Warning]
+> For optimal compatibility, LuaLS version 3.19 is recommended; earlier versions lack some features. V4 is currently not supported.
 
 ## Configuration Options
 
