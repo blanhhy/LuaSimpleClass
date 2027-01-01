@@ -521,67 +521,54 @@ function Lexer.isCodePosition(text, target)
     return true
 end
 
----收集 start 之前的连续 LuaDoc 注释行，返回带位置的结构化文档行。
+---@param body string
+---@param ci integer
+---@return integer?
+---@return SimpleClassPlugin.DocLine?
+local function nextLeadingDoc(body, ci)
+    while ci >= 1 and (body:sub(ci, ci) == ' ' or body:sub(ci, ci) == '\t') do
+        ci = ci - 1
+    end
+    if ci < 1 or body:sub(ci, ci) ~= '\n' then return nil end
+
+    local lineEnd = ci - 1
+    local lineStart = lineEnd
+    while lineStart >= 1 and body:sub(lineStart, lineStart) ~= '\n' do
+        lineStart = lineStart - 1
+    end
+    lineStart = lineStart + 1
+
+    local indent, tline = body:sub(lineStart, lineEnd):match('^([ \t]*)(.*)$')
+    if not tline or not tline:match('^%-%-') then return nil end
+    if tline:match('^%-%-%-@field') then
+        -- ---@field 属于类字段声明而非成员文档，并截断其上方注解。
+        return nil
+    end
+    return lineStart - 1, {
+        text = tline,
+        start = lineStart,
+        finish = lineEnd,
+        indent = indent or '',
+    }
+end
+
+---从 start 向前逐个产生连续注释行（含普通 -- 与 LuaDoc ---，由近到远）。
 ---@param body string
 ---@param start integer
----@return SimpleClassPlugin.DocLine[]
-function Lexer.leadingDocs(body, start)
-    local docs = {}
-    local ci = start - 1
-    while ci >= 1 do
-        while ci >= 1 and (body:sub(ci, ci) == ' ' or body:sub(ci, ci) == '\t') do
-            ci = ci - 1
-        end
-        if ci < 1 or body:sub(ci, ci) ~= '\n' then
-            break
-        end
-        ci = ci - 1
-        local lineEnd = ci
-        while ci >= 1 and body:sub(ci, ci) ~= '\n' do
-            ci = ci - 1
-        end
-        local lineStart = ci + 1
-        local line = body:sub(lineStart, lineEnd)
-        local tline = line:gsub('^%s+', '')
-        if tline:match('^%-%-%-@field') then
-            -- ---@field 属于类字段声明而非成员文档，并截断其上方注解。
-            break
-        end
-        if not line:match('^%s*---') then
-            break
-        end
-        table.insert(docs, 1, {
-            text = tline,
-            start = lineStart,
-            finish = lineEnd,
-            indent = line:match('^[ \t]*') or '',
-        })
-    end
-    return docs
-end
+---@return fun(body: string, control: integer): integer?, SimpleClassPlugin.DocLine?
+---@return string
+---@return integer
+function Lexer.leadingDocs(body, start) return nextLeadingDoc, body, start - 1 end
 
 -- ============================================================================
 -- 2. DocType：LuaDoc 类型文本解析
 -- ============================================================================
 local DocType = {}
----@param tokens SimpleClassPlugin.DocTypeToken[]
----@param text string
----@param kind 'string'|'code'|'name'|'symbol'|'integer'
----@param s integer
----@param e integer
-local function pushDocTypeToken(tokens, text, kind, s, e)
-    tokens[#tokens + 1] = {
-        kind = kind,
-        start = s,
-        finish = e,
-        value = text:sub(s, e),
-    }
-end
 
 ---@param text string
 ---@return SimpleClassPlugin.DocTypeToken[]
 function DocType.tokenize(text)
-    local tokens = {}
+    local tokens = {} ---@type SimpleClassPlugin.DocTypeToken[]
     local i = 1
     local n = #text
     while i <= n do
@@ -590,56 +577,54 @@ function DocType.tokenize(text)
             i = i + 1
         elseif c == '"' or c == "'" then
             local s = i
-            local e = Lexer.skipShortString(text, i)
-            pushDocTypeToken(tokens, text, 'string', s, math.min(e - 1, n))
-            i = e
+            i = Lexer.skipShortString(text, i)
+            local e = math.min(i - 1, n)
+            tokens[#tokens+1] = {kind = 'string', start = s, finish = e, value = text:sub(s, e)}
         elseif c == '`' then
             local s = i
-            local e = Lexer.skipBacktick(text, i)
-            pushDocTypeToken(tokens, text, 'code', s, math.min(e - 1, n))
-            i = e
+            i = Lexer.skipBacktick(text, i)
+            local e = math.min(i - 1, n)
+            tokens[#tokens+1] = {kind = 'code', start = s, finish = e, value = text:sub(s, e)}
         elseif c == '[' then
             local e = Lexer.skipLongBracket(text, i)
             if e then
-                pushDocTypeToken(tokens, text, 'string', i, math.min(e - 1, n))
+                local e_min = math.min(e - 1, n)
+                tokens[#tokens+1] = {kind = 'string', start = i, finish = e_min, value = text:sub(i, e_min)}
                 i = e
             elseif text:sub(i, i + 1) == '[]' then
-                pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
+                tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i + 1, value = text:sub(i, i + 1)}
                 i = i + 2
             else
-                pushDocTypeToken(tokens, text, 'symbol', i, i)
+                tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i, value = text:sub(i, i)}
                 i = i + 1
             end
         elseif text:sub(i, i + 3) == '...' then
-            pushDocTypeToken(tokens, text, 'symbol', i, i + 2)
+            tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i + 2, value = text:sub(i, i + 2)}
             i = i + 3
         elseif text:sub(i, i + 1) == '..' then
-            pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
+            tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i + 1, value = text:sub(i, i + 1)}
             i = i + 2
         elseif text:sub(i, i + 1) == '[]' then
-            pushDocTypeToken(tokens, text, 'symbol', i, i + 1)
+            tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i + 1, value = text:sub(i, i + 1)}
             i = i + 2
         elseif c:match('[%a_]') then
             local s = i
             i = i + 1
             while i <= n do
                 local ch = text:sub(i, i)
-                if ch:match('[%w_%.%-%*]') then
-                    i = i + 1
-                else
-                    break
-                end
+                if not ch:match('[%w_%.%-%*]') then break end
+                i = i + 1
             end
-            pushDocTypeToken(tokens, text, 'name', s, i - 1)
+            tokens[#tokens+1] = {kind = 'name', start = s, finish = i - 1, value = text:sub(s, i - 1)}
         elseif c:match('%d') or (c == '-' and text:sub(i + 1, i + 1):match('%d')) then
             local s = i
             if c == '-' then i = i + 1 end
             while i <= n and text:sub(i, i):match('%d') do
                 i = i + 1
             end
-            pushDocTypeToken(tokens, text, 'integer', s, i - 1)
+            tokens[#tokens+1] = {kind = 'integer', start = s, finish = i - 1, value = text:sub(s, i - 1)}
         else
-            pushDocTypeToken(tokens, text, 'symbol', i, i)
+            tokens[#tokens+1] = {kind = 'symbol', start = i, finish = i, value = text:sub(i, i)}
             i = i + 1
         end
     end
@@ -722,13 +707,8 @@ function DocType.extract(text)
             local saveSigns = pos
             pos = pos + 1
             local parsed = parseType()
-            if parsed then
-                while consumeSymbol(',') do
-                    if not parseType() then
-                        parsed = nil
-                        break
-                    end
-                end
+            while parsed and consumeSymbol(',') do
+                parsed = parseType()
             end
             if not parsed or not consumeSymbol('>') then
                 pos = saveSigns
@@ -763,17 +743,16 @@ function DocType.extract(text)
                     local saveComma = pos
                     pos = pos + 1
                     local nextRet = parseType()
-                    if nextRet then
-                        if tokens[pos] and tokens[pos].kind == 'symbol'
-                            and tokens[pos].value == ':' then
-                            pos = pos + 1
-                            nextRet = parseType() or nextRet
-                        end
-                        ret = nextRet
-                    else
+                    if not nextRet then
                         pos = saveComma
                         break
                     end
+                    if tokens[pos] and tokens[pos].kind == 'symbol'
+                        and tokens[pos].value == ':' then
+                        pos = pos + 1
+                        nextRet = parseType() or nextRet
+                    end
+                    ret = nextRet
                 end
             end
             if ret then last = ret end
@@ -834,30 +813,22 @@ function DocType.extract(text)
         end
         while tokens[pos] do
             local nxt = tokens[pos]
-            if nxt.kind == 'symbol' and nxt.value == '<' then
+            if nxt.kind ~= 'symbol'  then break
+            elseif nxt.value == '[]' then last = consume()
+            elseif nxt.value ~= '<'  then break
+            else
                 local save = pos
                 pos = pos + 1
-                local ok = parseType() ~= nil
-                if ok then
-                    while tokens[pos] and tokens[pos].kind == 'symbol'
-                        and tokens[pos].value == ',' do
-                        pos = pos + 1
-                        if not parseType() then
-                            ok = false
-                            break
-                        end
-                    end
+                local parsed = parseType()
+                while parsed and tokens[pos]
+                    and tokens[pos].kind == 'symbol'
+                    and tokens[pos].value == ',' do
+                    pos = pos + 1
+                    parsed = parseType()
                 end
-                local close = ok and consumeSymbol('>') or nil
-                if close then
-                    last = close
-                else
-                    pos = save
-                    break
-                end
-            elseif nxt.kind == 'symbol' and nxt.value == '[]' then
-                last = consume()
-            else
+                local close = parsed and consumeSymbol('>')
+                if close then last = close end
+                pos = save
                 break
             end
         end
@@ -872,13 +843,12 @@ function DocType.extract(text)
             local save = pos
             pos = pos + 1
             local unitLast = parseTypeUnit()
-            if unitLast then
-                last = unitLast
-                unitCount = unitCount + 1
-            else
+            if not unitLast then
                 pos = save
                 break
             end
+            last = unitLast
+            unitCount = unitCount + 1
         end
         local outerOptional = false
         if consumeSymbol('?') then
@@ -916,11 +886,7 @@ function DocType.declareFieldNameType(line)
             or typ:match('^async%s+fun%f[%W]') ~= nil
     end
     if optional == '?' and not isOptional then
-        if compound then
-            typ = '(' .. typ .. ')?'
-        else
-            typ = typ .. '?'
-        end
+        typ = compound and ('(' .. typ .. ')?') or (typ .. '?')
     end
     return name, typ
 end
@@ -997,36 +963,31 @@ function DocType.typePrefix(text)
                 depth = depth + 1
                 i = i + 1
             end
-        else
-            if c == '(' or c == '[' or c == '{' or c == '<' then
-                depth = depth + 1
-                i = i + 1
-            elseif c == ')' or c == ']' or c == '}' or c == '>' then
-                if depth > 0 then depth = depth - 1 end
-                i = i + 1
-            elseif c == ':' and depth == 0 and not inFunReturn then
-                if DocType.startsFunctionType(text:sub(1, i - 1)) then
-                    inFunReturn = true
-                end
-                i = i + 1
-            elseif (c == ' ' or c == '\t') and depth == 0 then
-                local j = i
-                while j <= n and (text:sub(j, j) == ' ' or text:sub(j, j) == '\t') do
-                    j = j + 1
-                end
-                local prevC = text:sub(i - 1, i - 1)
-                local nextC = text:sub(j, j)
-                local continues = nextC == '|' or nextC == '&'
-                    or prevC == '|' or prevC == '&'
-                    or (inFunReturn and prevC == ':')
-                if continues then
-                    i = j
-                else
-                    break
-                end
-            else
-                i = i + 1
+        elseif c == '(' or c == '[' or c == '{' or c == '<' then
+            depth = depth + 1
+            i = i + 1
+        elseif c == ')' or c == ']' or c == '}' or c == '>' then
+            if depth > 0 then depth = depth - 1 end
+            i = i + 1
+        elseif c == ':' and depth == 0 and not inFunReturn then
+            if DocType.startsFunctionType(text:sub(1, i - 1)) then
+                inFunReturn = true
             end
+            i = i + 1
+        elseif (c == ' ' or c == '\t') and depth == 0 then
+            local j = i
+            while j <= n and (text:sub(j, j) == ' ' or text:sub(j, j) == '\t') do
+                j = j + 1
+            end
+            local prevC = text:sub(i - 1, i - 1)
+            local nextC = text:sub(j, j)
+            local continues = nextC == '|' or nextC == '&'
+                or prevC == '|' or prevC == '&'
+                or (inFunReturn and prevC == ':')
+            if not continues then break end
+            i = j
+        else
+            i = i + 1
         end
     end
     local typ = text:sub(1, i - 1):gsub('%s+$', '')
@@ -1048,13 +1009,8 @@ end
 ---@return string
 function DocTags.stripFirstParam(params)
     local firstComma = params:find(',')
-    if firstComma then
-        local rest = params:sub(firstComma + 1)
-        rest = rest:gsub('^%s+', '')
-        return rest
-    else
-        return ''
-    end
+    if not firstComma then return '' end
+    return (params:sub(firstComma + 1):gsub('^%s+', ''))
 end
 
 ---@param params string?
@@ -1699,11 +1655,10 @@ local function markAssignmentBefore(tokens, unsafe, eqIdx)
             and (prev.value == '.' or prev.value == ':')) then
             unsafe[t.value] = true
         end
-        if prev and prev.kind == 'symbol' and prev.value == ',' then
-            j = j - 2
-        else
+        if not (prev and prev.kind == 'symbol' and prev.value == ',') then
             break
         end
+        j = j - 2
     end
 end
 
@@ -1727,11 +1682,11 @@ function Body.unsafeNames(tokens)
                     while j <= n and tokens[j].kind == 'word' do
                         unsafe[tokens[j].value] = true
                         j = j + 1
-                        if tokens[j] and tokens[j].kind == 'symbol' and tokens[j].value == ',' then
-                            j = j + 1
-                        else
+                        if not (tokens[j] and tokens[j].kind == 'symbol'
+                            and tokens[j].value == ',') then
                             break
                         end
+                        j = j + 1
                     end
                 end
             elseif v == 'for' then
@@ -2162,13 +2117,10 @@ function Syntax.parseClassBlock(text, startPos)
                         pos = Lexer.skipComment(text, pos)
                     elseif c:match('[%w_]') then
                         local iend = text:find('[%s,)]', pos)
-                        if iend then
-                            local iname = text:sub(pos, iend - 1)
-                            implementsList[#implementsList + 1] = iname
-                            pos = iend
-                        else
-                            break
-                        end
+                        if not iend then break end
+                        local iname = text:sub(pos, iend - 1)
+                        implementsList[#implementsList + 1] = iname
+                        pos = iend
                     else
                         pos = pos + 1
                     end
@@ -2323,10 +2275,9 @@ function Syntax.parseAliasEntry(body, start, aliasNames)
         finish = Lexer.findFieldEnd(body, start)
     end
     local before = body:sub(1, start - 1)
-    local docLines = Lexer.leadingDocs(body, start)
     local docs = {}
-    for idx, dl in ipairs(docLines) do
-        docs[idx] = dl.text
+    for _, dl in Lexer.leadingDocs(body, start) do
+        table.insert(docs, 1, dl.text)
     end
     local isOverride = before:match('^%s*%-%-%-@override%s*$')
         or before:match('\n%s*%-%-%-@override%s*$')
@@ -2418,10 +2369,11 @@ function Syntax.parseMethods(body, aliasNames)
             i = fieldEnd
         else
 
-        local docLines = Lexer.leadingDocs(body, i)
+        local docLines = {}
         local commentLines = {}
-        for idx, dl in ipairs(docLines) do
-            commentLines[idx] = dl.text
+        for _, dl in Lexer.leadingDocs(body, i) do
+            table.insert(docLines, 1, dl)
+            table.insert(commentLines, 1, dl.text)
         end
 
         local rest = body:sub(afterFieldStart, math.min(afterFieldStart + 30, n))
@@ -2636,13 +2588,10 @@ function Syntax.parseInterfaceBlock(text, startPos)
                 pos = Lexer.skipComment(text, pos)
             elseif c:match('[%w_]') then
                 local eend = text:find('[%s,)]', pos)
-                if eend then
-                    local ename = text:sub(pos, eend - 1)
-                    extendsList[#extendsList + 1] = ename
-                    pos = eend
-                else
-                    break
-                end
+                if not eend then break end
+                local ename = text:sub(pos, eend - 1)
+                extendsList[#extendsList + 1] = ename
+                pos = eend
             else
                 pos = pos + 1
             end
@@ -4245,13 +4194,7 @@ function Generator.rewrite(uri, text)
         local nextClass = Lexer.findDslKeyword(text, pos, 'class')
         local nextInterface = Lexer.findDslKeyword(text, pos, 'interface')
         local nextPos, isInterface
-        if nextClass and nextInterface then
-            if nextClass < nextInterface then
-                nextPos, isInterface = nextClass, false
-            else
-                nextPos, isInterface = nextInterface, true
-            end
-        elseif nextClass then
+        if nextClass and (not nextInterface or nextClass < nextInterface) then
             nextPos, isInterface = nextClass, false
         elseif nextInterface then
             nextPos, isInterface = nextInterface, true

@@ -30,3 +30,33 @@ local lines = Body.tokenize('[[a\nb]] x')
 assert(lines[1].kind == 'string' and lines[1].line == 1)
 assert(lines[2].value == 'x' and lines[2].line == 2)
 
+local docBody = '---@param x number\n--- doc\nfoo'
+local docs = {}
+for _, doc in Lexer.leadingDocs(docBody, docBody:find('foo', 1, true)) do
+    docs[#docs + 1] = doc.text
+end
+assert(#docs == 2 and docs[1] == '--- doc' and docs[2] == '---@param x number')
+
+local fieldBody = '--- field\n    ---@field x number\n    --- method\n    foo'
+local fieldDocs = {}
+for _, doc in Lexer.leadingDocs(fieldBody, fieldBody:find('foo', 1, true)) do
+    fieldDocs[#fieldDocs + 1] = doc
+end
+assert(#fieldDocs == 1)
+assert(fieldDocs[1].text == '--- method')
+assert(fieldDocs[1].indent == '    ')
+assert(fieldBody:sub(fieldDocs[1].start, fieldDocs[1].finish) == '    --- method')
+
+local mixedBody = '---@static\n-- description\nvalue = 1'
+local mixedDocs = {}
+for _, doc in Lexer.leadingDocs(mixedBody, mixedBody:find('value', 1, true)) do
+    mixedDocs[#mixedDocs + 1] = doc.text
+end
+assert(#mixedDocs == 2 and mixedDocs[1] == '-- description' and mixedDocs[2] == '---@static')
+
+local noDocs = 0
+for _, _ in Lexer.leadingDocs('x\ny', 3) do
+    noDocs = noDocs + 1
+end
+assert(noDocs == 0)
+
