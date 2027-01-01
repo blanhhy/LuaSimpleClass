@@ -22,6 +22,24 @@ local ENABLE_PATCHES = {
     'for_call_operator';
 }
 
+---@enum (key) metakey Lua 元表键名
+local OP_FROM_META = {
+    __add = 'add', __sub = 'sub', __mul = 'mul', __div = 'div', __mod = 'mod',
+    __pow = 'pow', __idiv = 'idiv', __band = 'band', __bor = 'bor', __bxor = 'bxor',
+    __shl = 'shl', __shr = 'shr', __concat = 'concat', __unm = 'unm',
+    __bnot = 'bnot', __len = 'len', __call = 'call',
+    __eq = '', __lt = '', __le = '', __tostring = '', __index = '',
+    __newindex = '', __gc = '', __mode = '', __metatable = '', __name = '',
+    __pairs = '', __ipairs = '', __close = '',
+}
+
+local CONTINUATION_SYMBOLS = {
+    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
+    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
+    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
+}
+
+
 -- ============================================================================
 -- 0. 公共类型定义
 -- ============================================================================
@@ -41,6 +59,8 @@ local ENABLE_PATCHES = {
 ---| 'class'
 ---| 'static'
 ---| 'instance'
+
+---@alias SimpleClassPlugin.OperatorName 'add'|'sub'|'mul'|'div'|'mod'|'pow'|'idiv'|'band'|'bor'|'bxor'|'shl'|'shr'|'concat'|'unm'|'bnot'|'len'|'call'|''
 
 ---词法扫描中需要在 C 层 string.find 匹配的特殊字符集合。
 ---@alias SimpleClassPlugin.CodePattern '["\'%[%-]'
@@ -1579,14 +1599,6 @@ function Body.splitIfBranches(tokens, ifIdx, endIdx)
     return branches, hasElse
 end
 
----跨行表达式续行时，位于行尾或行首仍表示表达式未结束的符号。
----@type table<string, boolean>
-Body.CONTINUATION_SYMBOLS = {
-    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
-    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
-    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
-}
-
 ---@param tokens SimpleClassPlugin.Token[]
 ---@param startIdx integer
 ---@param endIdx integer
@@ -1792,14 +1804,14 @@ function Body.returns(body)
                 elseif endedByLine and j <= #tokens then
                     local nextTok = tokens[j]
                     local continues = nextTok.kind == 'symbol'
-                        and Body.CONTINUATION_SYMBOLS[nextTok.value] == true
+                        and CONTINUATION_SYMBOLS[nextTok.value]
                     if not continues and nextTok.kind == 'word' then
                         continues = nextTok.value == 'and' or nextTok.value == 'or'
                     end
                     if not continues and #expr > 0 then
                         local prev = expr[#expr]
                         if prev.kind == 'symbol'
-                            and Body.CONTINUATION_SYMBOLS[prev.value] == true then
+                            and CONTINUATION_SYMBOLS[prev.value] then
                             continues = true
                         elseif prev.kind == 'word' and (
                             prev.value == 'and' or prev.value == 'or') then
@@ -2156,35 +2168,15 @@ end
 
 ---@param text string
 ---@param classStart integer
----@return boolean
 function Syntax.classResultIsRhs(text, classStart)
     local lineStart = classStart
     while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1) ~= '\n' do
         lineStart = lineStart - 1
     end
     local prefix = text:sub(lineStart, classStart - 1):gsub('%s+$', '')
-    if prefix == '' then return false end
-    if prefix:match('[=,(%[%{]%s*$') then return true end
-    if prefix:match('%f[%w_]return%s*$')
-    or prefix:match('%f[%w_]and%s*$')
-    or prefix:match('%f[%w_]or%s*$')
-    or prefix:match('%f[%w_]not%s*$') then
-        return true
-    end
-    return false
+    return prefix:match('[=,(%[%{]$') ~= nil
+        or prefix:match('%f[%w_](return|and|or|not)$') ~= nil
 end
-
----Lua 元方法名到 LuaLS `@operator` 名称的映射；空字符串表示无对应操作符拼写。
----@type table<string, string>
-Syntax.OP_FROM_META = {
-    __add = 'add', __sub = 'sub', __mul = 'mul', __div = 'div', __mod = 'mod',
-    __pow = 'pow', __idiv = 'idiv', __band = 'band', __bor = 'bor', __bxor = 'bxor',
-    __shl = 'shl', __shr = 'shr', __concat = 'concat', __unm = 'unm',
-    __bnot = 'bnot', __len = 'len', __call = 'call',
-    __eq = '', __lt = '', __le = '', __tostring = '', __index = '',
-    __newindex = '', __gc = '', __mode = '', __metatable = '', __name = '',
-    __pairs = '', __ipairs = '', __close = '',
-}
 
 ---统一分类类体方法，保证解析与方法信息推导使用同一套判定。
 ---@param name string
@@ -2192,29 +2184,26 @@ Syntax.OP_FROM_META = {
 ---@param firstParam string?
 ---@param isGetter boolean
 ---@param isSetter boolean
----@return SimpleClassPlugin.MethodKind kind
----@return string? operatorName
+---@return SimpleClassPlugin.MethodKind
+---@return SimpleClassPlugin.OperatorName?
 function Syntax.classifyMethod(name, isStatic, firstParam, isGetter, isSetter)
-    local operatorName = Syntax.OP_FROM_META[name]
-    local kind ---@type SimpleClassPlugin.MethodKind
+    local operatorName = OP_FROM_META[name]
     if name == 'new' then
-        kind = 'new'
+        return 'new'
     elseif name == '__init' or name == 'constructor' then
-        kind = 'init'
+        return 'init'
     elseif operatorName ~= nil then
-        kind = 'meta'
+        return 'meta', operatorName
     elseif isGetter then
-        kind = 'getter'
+        return 'getter'
     elseif isSetter then
-        kind = 'setter'
-    elseif isStatic and (firstParam == 'cls' or firstParam == 'self') then
-        kind = 'class'
+        return 'setter'
+    elseif isStatic and (firstParam == 'cls' or firstParam == 'self' --[[or firstParam == 'this']]) then
+        return 'class'
     elseif isStatic then
-        kind = 'static'
-    else
-        kind = 'instance'
+        return 'static'
     end
-    return kind, operatorName
+    return 'instance'
 end
 
 ---@param body string
@@ -2519,12 +2508,12 @@ end
 
 ---@param fields string[]?
 ---@return string[] instanceFields
----@return string[] metaFields
+---@return metakey[] metaFields
 function Syntax.splitInterfaceMembers(fields)
-    local instanceFields = {}
-    local metaFields = {}
+    local instanceFields = {} ---@type string[]
+    local metaFields = {} ---@type metakey[]
     for _, name in ipairs(fields or {}) do
-        if Syntax.OP_FROM_META[name] ~= nil then
+        if OP_FROM_META[name] ~= nil then
             metaFields[#metaFields + 1] = name
         else
             instanceFields[#instanceFields + 1] = name
@@ -2533,24 +2522,18 @@ function Syntax.splitInterfaceMembers(fields)
     return instanceFields, metaFields
 end
 
----接口元方法对应操作符的默认返回类型。
----@type table<string, string>
-Syntax.INTERFACE_OPERATOR_RETURNS = {
-    eq = 'boolean',
-    lt = 'boolean',
-    le = 'boolean',
-    len = 'integer',
-    tostring = 'string',
-}
-
 ---@param interfaceName string
----@param metaName string
+---@param metaName metakey
 ---@return string?
 function Syntax.interfaceOperatorDoc(interfaceName, metaName)
-    local operatorName = Syntax.OP_FROM_META[metaName]
-    if not operatorName then return nil end
-    local returnType = Syntax.INTERFACE_OPERATOR_RETURNS[operatorName] or interfaceName
-    return ('---@operator %s: %s'):format(operatorName, returnType)
+    local operatorName = OP_FROM_META[metaName]
+    return operatorName and ('---@operator %s: %s'):format(operatorName,
+        (operatorName == 'eq' and 'boolean') or
+        (operatorName == 'lt' and 'boolean') or
+        (operatorName == 'le' and 'boolean') or
+        (operatorName == 'len' and 'integer') or
+        (operatorName == 'tostring' and 'string') or
+    interfaceName)
 end
 
 ---@param text string
@@ -4216,12 +4199,10 @@ function Generator.rewrite(uri, text)
                 pos = nextPos + 5
             else
                 local className = block.className
-                local parentName = block.parentName
                 local implementsList = block.implementsList
                 local classStart = block.startPos
                 local classEnd = block.finish
                 local body = block.body
-                local braceStart = block.braceStart
                 local impKwStart = block.implementsKwStart
                 local impFin = block.implementsFinish
                 if not Syntax.classResultIsRhs(text, classStart) then
@@ -4479,48 +4460,46 @@ end
 ---@param ast table
 ---@return table
 function AstBridge.transform(uri, ast)
-    if ok_luadoc and ok_guide and type(ast) == 'table' and ast.type == 'main' then
-        ---@param node table
-        local function transformNode(node)
-            if node.type == 'call' and node.args then
-                local classname = AstBridge.getClassName(node)
-                if classname then
-                    local classmeta = State.classMeta[uri] and State.classMeta[uri][classname]
-                    if classmeta and classmeta.parent and ok_vm then
-                        local parent = vm.getGlobal('type', classmeta.parent)
-                        if parent then
-                            for _, set in ipairs(AstBridge.docClassSets(parent, uri)) do
-                                for _, field in ipairs(vm.getFields(set)) do
-                                    local name = vm.getKeyName(field)
-                                    if name and not classmeta.fieldTypes[name] then
-                                        local okInfer, infer = pcall(vm.getInfer, field)
-                                        if okInfer and infer then
-                                            local okView, typ = pcall(infer.view, infer, uri)
-                                            if okView and typ and typ ~= 'unknown' then
-                                                classmeta.fieldTypes[name] = typ
-                                            end
-                                        end
-                                    end
+    if not (ok_luadoc and ok_guide and type(ast) == 'table' and ast.type == 'main') then
+        return ast
+    end
+    guide.eachSource(ast, function(node)
+        if node.type ~= 'call' or not node.args then return end
+        local classname = AstBridge.getClassName(node)
+        if not classname then return end
+
+        local classmeta = State.classMeta[uri] and State.classMeta[uri][classname]
+        if classmeta and classmeta.parent and ok_vm then
+            local parent = vm.getGlobal('type', classmeta.parent)
+            if parent then
+                for _, set in ipairs(AstBridge.docClassSets(parent, uri)) do
+                    for _, field in ipairs(vm.getFields(set)) do
+                        local name = vm.getKeyName(field)
+                        if name and not classmeta.fieldTypes[name] then
+                            local okInfer, infer = pcall(vm.getInfer, field)
+                            if okInfer and infer then
+                                local okView, typ = pcall(infer.view, infer, uri)
+                                if okView and typ and typ ~= 'unknown' then
+                                    classmeta.fieldTypes[name] = typ
                                 end
                             end
-                        end
-                    end
-                    for _, a in ipairs(node.args) do
-                        if a.type == 'table' then
-                            AstBridge.injectParams(
-                                ast,
-                                uri,
-                                classname,
-                                a,
-                                classmeta
-                            )
                         end
                     end
                 end
             end
         end
-        guide.eachSource(ast, transformNode)
-    end
+        for _, a in ipairs(node.args) do
+            if a.type == 'table' then
+                AstBridge.injectParams(
+                    ast,
+                    uri,
+                    classname,
+                    a,
+                    classmeta
+                )
+            end
+        end
+    end)
     return ast
 end
 
@@ -4528,32 +4507,41 @@ end
 -- 10. Diagnostics：自定义诊断器
 -- ============================================================================
 -- 机制：core.diagnostics.<name> 由 LS 按名动态 require，此处通过 package.loaded 预置。
+
+---@type table<string, {severity: SimpleClassPlugin.DiagnosticSeverity, status: SimpleClassPlugin.FileStatus, group: 'simpleclass', handler?: SimpleClassPlugin.DiagnosticHandler}>
 local Diagnostics = {}
 
 ---@param name string
 ---@param severity SimpleClassPlugin.DiagnosticSeverity
 ---@param status SimpleClassPlugin.FileStatus
 ---@param handler? SimpleClassPlugin.DiagnosticHandler
-function Diagnostics.register(name, severity, status, handler)
-    diag.register { name } {
+local function newDiagnostic(name, severity, status, handler)
+    Diagnostics[name] = {
         group    = 'simpleclass',
         severity = severity,
         status   = status,
+        handler  = handler,
     }
-    define.DiagnosticDefaultSeverity[name] = severity
-    define.DiagnosticDefaultNeededFileStatus[name] = status
-    package.loaded['core.diagnostics.' .. name] = handler or nil
 end
 
----清除 LuaLS 诊断注册缓存，强制下次重建。
-function Diagnostics.flush()
+local function setDiagnostics()
+    if not (ok_files and ok_define and ok_diag and ok_vm and ok_guide) then
+        return
+    end
+    for name, ctx in pairs(Diagnostics) do
+        local handler = ctx.handler
+        ctx.handler = nil
+        diag.register { name } (ctx)
+        define.DiagnosticDefaultSeverity[name] = ctx.severity
+        define.DiagnosticDefaultNeededFileStatus[name] = ctx.status
+        package.loaded['core.diagnostics.' .. name] = handler or nil
+    end
+    ---清除 LuaLS 诊断注册缓存，强制下次重建。
     diag._diagAndErrNames = nil
 end
 
----@param source any
----@param uri string
----@return string?
-function Diagnostics.getCanonicalVariableName(source, uri)
+
+local function getCanonicalVariableName(source, uri)
     local module = vm.getGlobal('type', 'simpleclass')
     if module then
         for _, set in ipairs(AstBridge.docClassSets(module, uri)) do
@@ -4597,7 +4585,7 @@ end
 ---@param finishOffset integer
 ---@return integer? start
 ---@return integer? finish
-function Diagnostics.rangeFromOriginal(state, startOffset, finishOffset)
+local function rangeFromOriginal(state, startOffset, finishOffset)
     if state.diffInfo then
         -- diffedPackPosition 的列重测包含目标字节，起点需后退一个字节；
         -- finish 保持在目标字符上，使范围包含方法名最后一个字符。
@@ -4613,9 +4601,8 @@ function Diagnostics.rangeFromOriginal(state, startOffset, finishOffset)
     end
 end
 
----@param uri string
----@param callback SimpleClassPlugin.DiagnosticCallback
-function Diagnostics.checkMissingImplements(uri, callback)
+
+newDiagnostic('missing-implements', 'Error', 'Any', function(uri, callback)
     local state = files.getState(uri)
     if not state then return end
 
@@ -4705,7 +4692,7 @@ function Diagnostics.checkMissingImplements(uri, callback)
                             local posRange = State.implPos[uri] and State.implPos[uri][selfName]
                             local start, finish = set.start, set.finish
                             if posRange then
-                                local rangeStart, rangeFinish = Diagnostics.rangeFromOriginal(
+                                local rangeStart, rangeFinish = rangeFromOriginal(
                                     state, posRange.start, posRange.finish)
                                 if rangeStart and rangeFinish then
                                     start, finish = rangeStart, rangeFinish
@@ -4723,11 +4710,10 @@ function Diagnostics.checkMissingImplements(uri, callback)
             end
         end
     end
-end
+end)
 
----@param uri string
----@param callback SimpleClassPlugin.DiagnosticCallback
-function Diagnostics.checkInvalidOverride(uri, callback)
+
+newDiagnostic('invalid-override', 'Warning', 'Any', function(uri, callback)
     local state = files.getState(uri)
     local classes = State.overridePos[uri]
     if not state or not classes then return end
@@ -4760,7 +4746,7 @@ function Diagnostics.checkInvalidOverride(uri, callback)
         for _, method in ipairs(info.methods) do
             local candidates = method.isMeta and metaCandidates or instanceCandidates
             if not candidates[method.name] then
-                local start, finish = Diagnostics.rangeFromOriginal(
+                local start, finish = rangeFromOriginal(
                     state, method.start, method.finish)
                 if start and finish then
                     callback {
@@ -4773,11 +4759,10 @@ function Diagnostics.checkInvalidOverride(uri, callback)
             end
         end
     end
-end
+end)
 
----@param uri string
----@param callback SimpleClassPlugin.DiagnosticCallback
-function Diagnostics.checkMissingImport(uri, callback)
+
+newDiagnostic('simpleclass-missing-import', 'Warning', 'Any', function(uri, callback)
     local state = files.getState(uri)
     if not state then return end
 
@@ -4811,7 +4796,7 @@ function Diagnostics.checkMissingImport(uri, callback)
 
     ---@param source table
     local function checkGlobal(source)
-        local canonicalName = Diagnostics.getCanonicalVariableName(source, uri)
+        local canonicalName = getCanonicalVariableName(source, uri)
         if canonicalName and canonicalName:match('^simpleclass%.') then
             callback {
                 start = source.start,
@@ -4822,12 +4807,10 @@ function Diagnostics.checkMissingImport(uri, callback)
         end
     end
     guide.eachSourceType(state.ast, 'getglobal', checkGlobal)
-end
+end)
 
 
----@param uri string
----@param callback SimpleClassPlugin.DiagnosticCallback
-function Diagnostics.checkZeroArgSuper(uri, callback)
+newDiagnostic('simpleclass-zero-arg-super', 'Error', 'Any', function(uri, callback)
     if not ok_config or not config.get then return end
     local ok, builtin = pcall(config.get, uri, 'Lua.runtime.builtin')
     if not ok or type(builtin) ~= 'table' or builtin.debug ~= 'disable' then return end
@@ -4846,7 +4829,7 @@ function Diagnostics.checkZeroArgSuper(uri, callback)
                 and open.kind == 'symbol' and open.value == '('
                 and close.kind == 'symbol' and close.value == ')'
             then
-                local rangeStart, rangeFinish = Diagnostics.rangeFromOriginal(
+                local rangeStart, rangeFinish = rangeFromOriginal(
                     state, tok.start, close.finish)
                 if rangeStart and rangeFinish then
                     callback {
@@ -4858,19 +4841,8 @@ function Diagnostics.checkZeroArgSuper(uri, callback)
             end
         end
     end
-end
+end)
 
----注册全部插件诊断器；LuaLS 内部模块缺失时静默跳过。
-function Diagnostics.setup()
-    if not (ok_files and ok_define and ok_diag and ok_vm and ok_guide) then
-        return
-    end
-    Diagnostics.register('missing-implements', 'Error', 'Any', Diagnostics.checkMissingImplements)
-    Diagnostics.register('invalid-override', 'Warning', 'Any', Diagnostics.checkInvalidOverride)
-    Diagnostics.register('simpleclass-missing-import', 'Warning', 'Any', Diagnostics.checkMissingImport)
-    Diagnostics.register('simpleclass-zero-arg-super', 'Error', 'Any', Diagnostics.checkZeroArgSuper)
-    Diagnostics.flush()
-end
 
 -- ============================================================================
 -- 11. Patcher：LuaLS VM 补丁加载
@@ -4881,7 +4853,6 @@ local Patcher = {}
 ---@class SimpleClassPlugin.PatchState
 ---@field [string] table|false|nil
 
----补丁器上下文与 `patches/` 中补丁共享同一类型契约。
 ---@alias SimpleClassPlugin.PatchContext LLSPatch
 
 ---@return string?
@@ -4972,7 +4943,7 @@ end
 -- 12. Hooks：LuaLS 插件入口与诊断/补丁挂载
 -- ============================================================================
 
-Diagnostics.setup()
+setDiagnostics()
 Patcher.run(ENABLE_PATCHES)
 
 OnSetText = Generator.rewrite
