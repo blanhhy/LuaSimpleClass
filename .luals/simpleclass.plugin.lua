@@ -43,17 +43,13 @@ local CONTINUATION_SYMBOLS = {
 ---@field finish integer
 ---@field text string
 
----@alias SimpleClassPlugin.MethodKind
----| 'new'
----| 'init'
----| 'meta'
----| 'getter'
----| 'setter'
----| 'class'
----| 'static'
----| 'instance'
-
+---@alias SimpleClassPlugin.Method.Kind 'new'|'init'|'meta'|'getter'|'setter'|'class'|'static'|'instance'
 ---@alias SimpleClassPlugin.OperatorName 'add'|'sub'|'mul'|'div'|'mod'|'pow'|'idiv'|'band'|'bor'|'bxor'|'shl'|'shr'|'concat'|'unm'|'bnot'|'len'|'call'|''
+
+---@alias SimpleClassPlugin.DiagnosticSeverity 'Hint'|'Information'|'Warning'|'Error'
+---@alias SimpleClassPlugin.FileStatus 'Any'|'Opened'|'None'
+---@alias SimpleClassPlugin.DiagnosticCallback fun(diag: SimpleClassPlugin.Diagnostic)
+---@alias SimpleClassPlugin.DiagnosticHandler fun(uri: string, callback: SimpleClassPlugin.DiagnosticCallback)
 
 ---词法扫描中需要在 C 层 string.find 匹配的特殊字符集合。
 ---@alias SimpleClassPlugin.CodePattern '["\'%[%-]'
@@ -108,7 +104,7 @@ local CONTINUATION_SYMBOLS = {
 ---@field docs string[]
 
 ---@class SimpleClassPlugin.MethodDescriptor
----@field kind SimpleClassPlugin.MethodKind
+---@field kind SimpleClassPlugin.Method.Kind
 ---@field params string
 
 ---@class SimpleClassPlugin.Method : SimpleClassPlugin.MethodDescriptor
@@ -117,7 +113,7 @@ local CONTINUATION_SYMBOLS = {
 ---@field body string
 ---@field docs string[]
 ---@field docLines SimpleClassPlugin.DocLine[]
----@field kind SimpleClassPlugin.MethodKind
+---@field kind SimpleClassPlugin.Method.Kind
 ---@field operatorName? string
 ---@field isMeta boolean
 ---@field isStatic boolean
@@ -170,7 +166,7 @@ local CONTINUATION_SYMBOLS = {
 ---@field receiverName? string
 ---@field target string
 ---@field usesColon boolean
----@field kind? SimpleClassPlugin.MethodKind
+---@field kind? SimpleClassPlugin.Method.Kind
 ---@field operatorName? string
 
 ---@class SimpleClassPlugin.AstParamHint
@@ -230,11 +226,6 @@ local CONTINUATION_SYMBOLS = {
 ---@field start integer
 ---@field finish integer
 ---@field message string
-
----@alias SimpleClassPlugin.DiagnosticSeverity 'Hint'|'Information'|'Warning'|'Error'
----@alias SimpleClassPlugin.FileStatus 'Any'|'Opened'|'None'
----@alias SimpleClassPlugin.DiagnosticCallback fun(diag: SimpleClassPlugin.Diagnostic)
----@alias SimpleClassPlugin.DiagnosticHandler fun(uri: string, callback: SimpleClassPlugin.DiagnosticCallback)
 
 -- 插件级状态：跨阶段、跨文件记录工作区信息。
 ---@type SimpleClassPlugin.StateStore
@@ -2135,7 +2126,7 @@ function Syntax.parseClassBlock(text, startPos)
                 end
             else
                 -- Short form: `class "Child" : Base { ... }`.
-                local shortStart, shortEnd, shortParent, shortBrace = text:find(
+                local shortStart, _, shortParent, shortBrace = text:find(
                     '^:%s*([%w_]+)%s*()', pos)
                 if shortStart and text:sub(shortBrace, shortBrace) == '{' then
                     parentName = shortParent
@@ -2180,7 +2171,7 @@ end
 ---@param firstParam string?
 ---@param isGetter boolean
 ---@param isSetter boolean
----@return SimpleClassPlugin.MethodKind
+---@return SimpleClassPlugin.Method.Kind
 ---@return SimpleClassPlugin.OperatorName?
 function Syntax.classifyMethod(name, isStatic, firstParam, isGetter, isSetter)
     local operatorName = OP_FROM_META[name]
@@ -3688,7 +3679,6 @@ function Emitter.emitTypeDeclarations(out, block, build, allmeta)
     local declareFields = parsed.declareFields
     local classmeta = build.classMeta
     local classGenericNames = build.genericNames
-    local classGenericSpecs = build.genericSpecs
     local instanceType = build.instanceType
     local parent = parentName or 'object'
 
@@ -4140,13 +4130,12 @@ function Emitter.emitSuperStubs(diffs, text, block, build)
 end
 
 ---输出单个类的全部虚拟声明与源码差分。
----@param uri string
 ---@param text string
 ---@param block SimpleClassPlugin.ClassBlock
 ---@param build SimpleClassPlugin.ClassBuild
 ---@param allmeta table<string, SimpleClassPlugin.ClassMeta>
 ---@param diffs diff[]
-function Emitter.emitClass(uri, text, block, build, allmeta, diffs)
+function Emitter.emitClass(text, block, build, allmeta, diffs)
     local className = block.className
     local braceStart = block.braceStart
     local parsed = build.parsed
@@ -5061,7 +5050,7 @@ function OnSetText(uri, text)
                 if build.overrideRecord then
                     State.overridePos[uri][className] = build.overrideRecord
                 end
-                Emitter.emitClass(uri, text, block, build, State.classMeta[uri], diffs)
+                Emitter.emitClass(text, block, build, State.classMeta[uri], diffs)
                 if #implementsList > 0 and impKwStart and impFin then
                     State.implPos[uri][className] = { start = impKwStart, finish = impFin }
                 end
