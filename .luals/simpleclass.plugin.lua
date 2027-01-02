@@ -227,6 +227,28 @@ local State = {
     classMeta = {},
 }
 
+local PatchEnv = setmetatable({}, {__index=_G})
+local Patch = setmetatable({_module=PatchEnv, _valid=true, _origin={}}, {
+    __index = function(patch, key)
+        if not patch._valid then return patch end
+        local module = patch._module[key] or false
+        patch._module, patch._valid = module, type(module) == 'table'
+        return patch
+    end,
+    __newindex = function(patch, key, val)
+        if patch._valid then
+            local origin, module = patch._origin, patch._module
+            origin[module] = origin[module] or {}
+            if origin[module][key] == nil and module[key] ~= nil then
+                origin[module][key] = module[key]
+                module[key] = val
+        end end
+        patch._module, patch._valid = PatchEnv, true
+    end
+})
+
+PatchEnv.vm = vm
+
 
 -- ============================================================================
 -- 1. Lexer：纯文本扫描基元
@@ -4104,7 +4126,7 @@ function Emitter.emitClass(text, block, build, allmeta, diffs)
 end
 
 -- ============================================================================
--- 9. AstBridge：LuaLS AST 自注入
+-- 8. AstBridge：LuaLS AST 自注入
 -- ============================================================================
 local AstBridge = {}
 
@@ -4177,7 +4199,7 @@ end
 
 
 -- ============================================================================
--- 10. Diagnostics：自定义诊断器
+-- 9. Diagnostics：自定义诊断器
 -- ============================================================================
 -- 机制：core.diagnostics.<name> 由 LS 按名动态 require，此处通过 package.loaded 预置。
 
@@ -4501,422 +4523,322 @@ end)
 
 
 -- ============================================================================
--- 11. VM Patches：LuaLS v3.19 内部行为补丁（内联）
+-- 10. VM Patches：LuaLS v3.19 内部行为补丁
 -- ============================================================================
--- 目标版本是 LuaLS v3.19 全系列：@overload 分派与泛型 for 的 callable 迭代器
--- 推导都需要以下补丁；已修复这些问题的 v4 不再提供插件系统。
-if ok_vm and ok_guide then
-    local patchState = vm.__simpleclass_patcher_state
-    if not patchState then
-        patchState = {}
-        vm.__simpleclass_patcher_state = patchState
+
+-- ---- overload_dispatch：让更具体的 @overload 签名优先 ----
+local originalGetExactMatchedFunctions = vm.getExactMatchedFunctions
+
+-- 是否无信息量（any / unknown）
+---@param node table?
+---@return boolean
+local function isBroadNode(node)
+    if not node then return false end
+    for item in node:eachObject() do
+        local name = vm.getNodeName(item)
+        if name == 'any' or name == 'unknown' then
+            return true
+        end
     end
+    return false
+end
 
-    -- ---- overload_dispatch：让更具体的 @overload 签名优先 ----
-    if not patchState.overload_dispatch then
-        if type(vm.getExactMatchedFunctions) == 'function'
-            and type(vm.canCastType) == 'function'
-            and type(vm.isSubType) == 'function' then
-            local originalGetExactMatchedFunctions = vm.getExactMatchedFunctions
+-- 实参类型是否仍是未解析的泛型
+---@param node table
+---@return boolean
+local function isUnresolvedGeneric(node)
+    for item in node:eachObject() do
+        if item.type == 'doc.generic.name' or item.type == 'generic' then
+            return true
+        end
+    end
+    return false
+end
 
-            ---@param node table?
-            ---@return boolean
-            local function isBroadNode(node)
-                if not node then
-                    return false
+-- 两个类型是否共享至少一个字面量
+---@param literals table<string, boolean>?
+---@param other table<string, boolean>?
+---@return boolean
+local function shareLiteral(literals, other)
+    if not literals or not other then return false end
+    for literal in pairs(literals) do
+        if other[literal] then return true end
+    end
+    return false
+end
+
+---把一个候选签名折算成逐参类型摘要：泛型形参取约束、无约束泛型视为 any；
+---任一实参没有对应形参时返回 nil，表示该签名不接收这些实参。
+---@param func table
+---@param uri string
+---@param args table[]
+---@return table[]?
+local function parameterProfile(func, uri, args)
+    local bounds
+    for _, doc in ipairs(func.bindDocs or {}) do
+        if doc.type == 'doc.generic' then
+            for _, generic in ipairs(doc.generics or {}) do
+                local name = generic.generic and generic.generic[1]
+                if name and generic.extends then
+                    bounds = bounds or {}
+                    bounds[name] = vm.compileNode(generic.extends)
                 end
-                for item in node:eachObject() do
-                    local name = vm.getNodeName(item)
-                    if name == 'any' or name == 'unknown' then
-                        return true
-                    end
-                end
-                return false
             end
-
-            ---@param func table
-            ---@return table<string, any>
-            local function getGenericBounds(func)
-                local bounds = {}
-                for _, doc in ipairs(func.bindDocs or {}) do
-                    if doc.type == 'doc.generic' then
-                        for _, generic in ipairs(doc.generics or {}) do
-                            local name = generic.generic and generic.generic[1]
-                            if name then
-                                bounds[name] = generic.extends and vm.compileNode(generic.extends)
-                            end
-                        end
-                    end
-                end
-                return bounds
-            end
-
-            ---@param func table
-            ---@param param table
-            ---@return table? node
-            ---@return boolean genericBroad
-            local function getEffectiveParameter(func, param)
-                local node = vm.compileNode(param)
-                if not node then
-                    return nil, false
-                end
-                local bounds = getGenericBounds(func)
-                for item in node:eachObject() do
-                    if item.type == 'doc.generic.name' or item.type == 'generic' then
-                        local bound = bounds[item[1]]
-                        if bound then
-                            return bound, false
-                        end
-                        -- An unconstrained generic is equivalent to any for matching.
-                        return nil, true
-                    end
-                end
-                return node, false
-            end
-
-            ---@param node table?
-            ---@return boolean
-            local function isUnresolvedGenericNode(node)
-                if not node then
-                    return false
-                end
-                for item in node:eachObject() do
-                    if item.type == 'doc.generic.name'
-                        or item.type == 'generic'
-                    then
-                        return true
-                    end
-                end
-                return false
-            end
-
-            ---@param uri string
-            ---@param func table
-            ---@param args table[]?
-            ---@return boolean
-            local function isFunctionMatched(uri, func, args)
-                for i, arg in ipairs(args or {}) do
-                    local parameter = func.args and func.args[i]
-                    if not parameter then
-                        return false
-                    end
-                    local paramNode, genericBroad = getEffectiveParameter(func, parameter)
-                    if not genericBroad and not vm.canCastType(uri, paramNode, vm.compileNode(arg))
-                    then
-                        return false
-                    end
-                end
-                return true
-            end
-
-            ---@param func table
-            ---@param index integer
-            ---@return table?
-            local function getParameterInfo(func, index)
-                local parameter = func.args and func.args[index]
-                if not parameter then
-                    return nil
-                end
-
-                local node, genericBroad = getEffectiveParameter(func, parameter)
-                local literals, literalCount = vm.getLiterals(node)
-                return {
-                    node = node,
-                    broad = genericBroad or isBroadNode(node),
-                    literals = literals,
-                    literalCount = literalCount,
-                }
-            end
-
-            ---@param arg table
-            ---@return table
-            local function getArgumentInfo(arg)
-                local node = vm.compileNode(arg)
-                local literals, literalCount = vm.getLiterals(node)
-                return {
-                    node = node,
-                    broad = isBroadNode(node),
-                    literals = literals,
-                    literalCount = literalCount,
-                }
-            end
-
-            ---@param arg table
-            ---@param parameter table
-            ---@return boolean
-            local function hasLiteralMatch(arg, parameter)
-                if not arg.literals or not parameter.literals then
-                    return false
-                end
-                for literal in pairs(arg.literals) do
-                    if parameter.literals[literal] then
-                        return true
-                    end
-                end
-                return false
-            end
-
-            -- Compare two parameter types for one actual argument.
-            -- Returns 1 when first is more precise, -1 when second is more precise,
-            -- and 0 when the relationship is unknown or equivalent.
-            ---@param uri string
-            ---@param arg table
-            ---@param first table
-            ---@param second table
-            ---@return integer
-            local function compareParameter(uri, arg, first, second)
-                if first.broad ~= second.broad then
-                    return first.broad and -1 or 1
-                end
-                if first.broad then
-                    return 0
-                end
-
-                local firstLiteral = hasLiteralMatch(arg, first)
-                local secondLiteral = hasLiteralMatch(arg, second)
-                if firstLiteral ~= secondLiteral then
-                    return firstLiteral and 1 or -1
-                end
-                if firstLiteral and secondLiteral
-                    and first.literalCount ~= second.literalCount
-                then
-                    return first.literalCount < second.literalCount and 1 or -1
-                end
-
-                local firstExact = vm.isSubType(uri, arg.node, first.node) == true
-                    and vm.isSubType(uri, first.node, arg.node) == true
-                local secondExact = vm.isSubType(uri, arg.node, second.node) == true
-                    and vm.isSubType(uri, second.node, arg.node) == true
-                if firstExact ~= secondExact then
-                    return firstExact and 1 or -1
-                end
-
-                local firstToSecond = vm.isSubType(uri, first.node, second.node)
-                local secondToFirst = vm.isSubType(uri, second.node, first.node)
-                if firstToSecond == true and secondToFirst ~= true then
-                    return 1
-                end
-                if secondToFirst == true and firstToSecond ~= true then
-                    return -1
-                end
-                return 0
-            end
-
-            ---@param uri string
-            ---@param first table
-            ---@param second table
-            ---@param args table[]
-            ---@return boolean
-            local function isMoreSpecific(uri, first, second, args)
-                local better = false
-                for i, arg in ipairs(args) do
-                    local firstParameter = getParameterInfo(first, i)
-                    local secondParameter = getParameterInfo(second, i)
-                    if not firstParameter or not secondParameter then
-                        return false
-                    end
-
-                    local relation = compareParameter(uri, arg, firstParameter, secondParameter)
-                    if relation < 0 then
-                        return false
-                    elseif relation > 0 then
-                        better = true
-                    end
-                end
-                return better
-            end
-
-            ---@param func table
-            ---@param args table[]?
-            ---@return table[]?
-            local function patchedGetExactMatchedFunctions(func, args)
-                local matches = originalGetExactMatchedFunctions(func, args)
-                if not matches or #matches < 2 then
-                    return matches
-                end
-
-                local uri = guide.getUri(func)
-
-                -- An unresolved generic argument is not specific enough to choose a signature.
-                for _, arg in ipairs(args or {}) do
-                    if isUnresolvedGenericNode(vm.compileNode(arg)) then
-                        return matches
-                    end
-                end
-
-                local argumentInfo = {}
-                for i, arg in ipairs(args or {}) do
-                    argumentInfo[i] = getArgumentInfo(arg)
-                    -- A broad actual value cannot select one overload safely.
-                    if argumentInfo[i].broad then
-                        return matches
-                    end
-                end
-
-                local matched = {}
-                for _, candidate in ipairs(matches) do
-                    if isFunctionMatched(uri, candidate, args) then
-                        matched[#matched + 1] = candidate
-                    end
-                end
-                if #matched < 2 then
-                    return #matched > 0 and matched or matches
-                end
-
-                local dominated = {}
-                for i, candidate in ipairs(matched) do
-                    for j, other in ipairs(matched) do
-                        if i ~= j and isMoreSpecific(uri, other, candidate, argumentInfo) then
-                            dominated[i] = true
-                            break
-                        end
-                    end
-                end
-
-                local selected = {}
-                for i, candidate in ipairs(matched) do
-                    if not dominated[i] then
-                        selected[#selected + 1] = candidate
-                    end
-                end
-                return #selected > 0 and selected or matched
-            end
-
-            vm.getExactMatchedFunctions = patchedGetExactMatchedFunctions
-            patchState.overload_dispatch = true
-        else
-            print("Failed to apply patch 'overload_dispatch': type mismatch in required functions.")
         end
     end
 
-    -- ---- for_call_operator：泛型 for 的 callable 迭代器推导 ----
-    if not patchState.for_call_operator then
-        if type(vm.compileNode) == 'function'
-            and type(vm.runOperator) == 'function'
-            and type(vm.getNode) == 'function'
-            and type(vm.setNode) == 'function'
-            and type(vm.removeNode) == 'function' then
-            local originalCompileNode = vm.compileNode
+    local profile = {}
+    for i, arg in ipairs(args) do
+        local parameter = func.args and func.args[i]
+        if not parameter then return nil end
+        local node = vm.compileNode(parameter)
+        if not node then return nil end
 
-            ---source 是否为泛型 for 的控制变量。是则返回其所在的 `in` 节点。
-            ---用 keys 做同一性判定，把 explist（同为 in 节点的子节点）排除在外，
-            ---避免 runOperator 内部递归回自身。
-            ---@param source table
-            ---@return table?
-            local function getForInNode(source)
-                local parent = source.parent
-                if not parent or parent.type ~= 'in' or not parent.keys then
-                    return nil
-                end
-                for i = 1, #parent.keys do
-                    if parent.keys[i] == source then
-                        return parent
-                    end
-                end
+        local broad = false
+        for item in node:eachObject() do
+            if item.type == 'doc.generic.name' or item.type == 'generic' then
+                node = bounds and bounds[item[1]]
+                broad = node == nil
+                break
+            end
+        end
+        if not broad then
+            broad = isBroadNode(node)
+            if not broad and not vm.canCastType(uri, node, vm.compileNode(arg)) then
                 return nil
             end
+        end
 
-            ---节点中是否含有内建的 unknown 类型
-            ---@param node table?
-            ---@return boolean
-            local function hasUnknown(node)
-                if not node then
-                    return false
-                end
-                for obj in node:eachObject() do
-                    if obj.type == 'global' and obj.cate == 'type'
-                    and obj.name == 'unknown' then
-                        return true
-                    end
-                end
-                return false
-            end
+        local literals, literalCount = nil, 0
+        if node then
+            literals, literalCount = vm.getLiterals(node)
+        end
+        profile[i] = {
+            node = node,
+            broad = broad,
+            literals = literals,
+            literalCount = literalCount,
+        }
+    end
+    return profile
+end
 
-            ---迭代器若是调用表达式，可能被 vm.selectNode 注入的 unknown 污染了共享的
-            ---call.return 缓存。此处只清掉被污染的那一项，让该调用干净重编，还原迭代器
-            ---值的真实类型。仅在确实含 unknown 时动手，避免无谓改动。
-            ---@param iterExp table
-            ---@return boolean cleaned
-            local function cleanPollutedCall(iterExp)
-                if iterExp.type ~= 'call' then
-                    return false
-                end
-                local callee = iterExp.node
-                if not callee then
-                    return false
-                end
-                local callReturns = callee._callReturns
-                local slot = callReturns and callReturns[1]
-                if not slot or not hasUnknown(vm.getNode(slot)) then
-                    return false
-                end
-                callReturns[1] = nil
-                vm.removeNode(iterExp)
-                vm.compileNode(iterExp)
-                return true
-            end
+-- 比较两个形参对同一实参的精确定序：1 表示前者更具体，-1 表示后者更具体，
+-- 0 表示无法区分（含双方都无信息量）。
+---@param uri string
+---@param argInfo table
+---@param first table
+---@param second table
+---@return integer
+local function compareParameter(uri, argInfo, first, second)
+    if first.broad ~= second.broad then
+        return first.broad and -1 or 1
+    end
+    if first.broad then
+        return 0
+    end
 
-            ---用迭代器的 call 运算符结果补齐控制变量类型
-            ---@param source table
-            ---@return boolean applied
-            local function applyCallOperator(source)
-                local parent = getForInNode(source)
-                if not parent then
-                    return false
-                end
-                local exps = parent.exps
-                local iterExp = exps and exps[1]
-                if not iterExp then
-                    return false
-                end
+    local firstLiteral = shareLiteral(argInfo.literals, first.literals)
+    local secondLiteral = shareLiteral(argInfo.literals, second.literals)
+    if firstLiteral ~= secondLiteral then
+        return firstLiteral and 1 or -1
+    end
+    if firstLiteral and first.literalCount ~= second.literalCount then
+        return first.literalCount < second.literalCount and 1 or -1
+    end
 
-                local opNode = vm.runOperator('call', iterExp)
-                if not opNode or not opNode:isTyped() then
-                    -- 迭代器值被 unknown 短路时，清掉污染后重试
-                    if cleanPollutedCall(iterExp) then
-                        opNode = vm.runOperator('call', iterExp)
-                    end
-                end
-                if not opNode or not opNode:isTyped() then
-                    return false
-                end
-                -- 剥离可空性：泛型 for 里 nil 是循环停止信号，不应出现在循环变量类型上
-                -- （与 compileForVars 的 getReturn(...):removeOptional() 行为一致）
-                local bound = opNode:copy()
-                bound:removeOptional()
-                vm.setNode(source, bound)
-                return true
-            end
+    local firstExact = vm.isSubType(uri, argInfo.node, first.node) == true
+        and vm.isSubType(uri, first.node, argInfo.node) == true
+    local secondExact = vm.isSubType(uri, argInfo.node, second.node) == true
+        and vm.isSubType(uri, second.node, argInfo.node) == true
+    if firstExact ~= secondExact then
+        return firstExact and 1 or -1
+    end
 
-            ---@param source table
-            ---@return table?
-            local function patchedCompileNode(source)
-                local node = originalCompileNode(source)
+    local firstToSecond = vm.isSubType(uri, first.node, second.node)
+    local secondToFirst = vm.isSubType(uri, second.node, first.node)
+    if firstToSecond == true and secondToFirst ~= true then
+        return 1
+    end
+    if secondToFirst == true and firstToSecond ~= true then
+        return -1
+    end
+    return 0
+end
 
-                -- 仅处理泛型 for 控制变量，且默认推导未定型的情况
-                if node and source and source.parent
-                and not node:isTyped()
-                and source.parent.type == 'in' then
-                    -- 依赖 LuaLS 未公开的细节，隔离异常以免波及正常诊断
-                    local ok, applied = pcall(applyCallOperator, source)
-                    if ok and applied then
-                        return vm.getNode(source)
-                    end
-                end
-
-                return node
-            end
-
-            vm.compileNode = patchedCompileNode
-            patchState.for_call_operator = true
-        else
-            print("Failed to apply patch 'for_call_operator': type mismatch in required functions.")
+-- 前者是否在每个实参上不弱于后者，且至少一处更强
+---@param uri string
+---@param first table[]
+---@param second table[]
+---@param argInfos table[]
+---@return boolean
+local function isMoreSpecific(uri, first, second, argInfos)
+    local better = false
+    for i, argInfo in ipairs(argInfos) do
+        local firstParam, secondParam = first[i], second[i]
+        if not firstParam or not secondParam then
+            return false
+        end
+        local relation = compareParameter(uri, argInfo, firstParam, secondParam)
+        if relation < 0 then
+            return false
+        elseif relation > 0 then
+            better = true
         end
     end
+    return better
+end
+
+---@param func table
+---@param args table[]?
+---@return table[]?
+function Patch.vm.getExactMatchedFunctions(func, args)
+    local matches = originalGetExactMatchedFunctions(func, args)
+    if not matches or #matches < 2 or not args or #args == 0 then
+        return matches
+    end
+
+    -- 无信息量的实参（any / unknown / 未解析泛型）不足以在重载间做出选择。
+    local argInfos = {}
+    for i, arg in ipairs(args) do
+        local node = vm.compileNode(arg)
+        if not node or isBroadNode(node) or isUnresolvedGeneric(node) then
+            return matches
+        end
+        local literals, literalCount = vm.getLiterals(node)
+        argInfos[i] = {
+            node = node,
+            literals = literals,
+            literalCount = literalCount,
+        }
+    end
+
+    local uri = guide.getUri(func)
+
+    -- 先收敛到仍能接收全部实参的候选，再剔除被同组其他签名严格支配的候选。
+    local candidateFuncs = {}
+    local candidateProfiles = {}
+    for _, candidate in ipairs(matches) do
+        local profile = parameterProfile(candidate, uri, args)
+        if profile then
+            candidateFuncs[#candidateFuncs + 1] = candidate
+            candidateProfiles[#candidateProfiles + 1] = profile
+        end
+    end
+    if #candidateFuncs < 2 then
+        return #candidateFuncs > 0 and candidateFuncs or matches
+    end
+
+    local selected = {}
+    for i, profile in ipairs(candidateProfiles) do
+        local dominated = false
+        for j, otherProfile in ipairs(candidateProfiles) do
+            if i ~= j and isMoreSpecific(uri, otherProfile, profile, argInfos) then
+                dominated = true
+                break
+            end
+        end
+        if not dominated then
+            selected[#selected + 1] = candidateFuncs[i]
+        end
+    end
+    return #selected > 0 and selected or candidateFuncs
+end
+
+-- ---- for_call_operator：泛型 for 的 callable 迭代器推导 ----
+local originalCompileNode = vm.compileNode
+
+---迭代器若是调用表达式，其共享的 call.return 缓存可能被 vm.selectNode 注入的
+---unknown 污染；只清掉被污染的那一项，让该调用干净重编，还原迭代器值的真实类型。
+---@param iterExp table
+---@return boolean cleaned
+local function cleanPollutedIterator(iterExp)
+    if iterExp.type ~= 'call' then return false end
+    local callee = iterExp.node
+    local callReturns = callee and callee._callReturns
+    local slot = callReturns and callReturns[1]
+    local slotNode = slot and vm.getNode(slot)
+    if not slotNode then return false end
+
+    local polluted = false
+    for obj in slotNode:eachObject() do
+        if obj.type == 'global' and obj.cate == 'type'
+        and obj.name == 'unknown' then
+            polluted = true
+            break
+        end
+    end
+    if not polluted then return false end
+
+    callReturns[1] = nil
+    vm.removeNode(iterExp)
+    vm.compileNode(iterExp)
+    return true
+end
+
+---用迭代器的 call 运算符结果补齐控制变量类型。
+---@param source table 控制变量节点
+---@param forInNode table 控制变量所属的 `in` 节点
+---@return boolean applied
+local function applyCallOperator(source, forInNode)
+    local iterExp = forInNode.exps and forInNode.exps[1]
+    if not iterExp then return false end
+
+    local opNode = vm.runOperator('call', iterExp)
+    if not opNode or not opNode:isTyped() then
+        -- 迭代器值被 unknown 短路时，清掉污染后重试
+        if cleanPollutedIterator(iterExp) then
+            opNode = vm.runOperator('call', iterExp)
+        end
+    end
+    if not opNode or not opNode:isTyped() then
+        return false
+    end
+
+    -- 剥离可空性：泛型 for 里 nil 是循环停止信号，不应出现在循环变量类型上
+    -- （与 compileForVars 的 getReturn(...):removeOptional() 行为一致）
+    local bound = opNode:copy()
+    bound:removeOptional()
+    vm.setNode(source, bound)
+    return true
+end
+
+---@param source table
+---@return table?
+function Patch.vm.compileNode(source)
+    local node = originalCompileNode(source)
+    if not node or not source or node:isTyped() then
+        return node
+    end
+
+    -- 只处理泛型 for 的控制变量：parent 是 `in` 节点，且自身出现在其 keys 中
+    -- （用 keys 做同一性判定，把同为 in 子节点的 explist 排除在外，
+    -- 避免 runOperator 内部递归回自身）。
+    local parent = source.parent
+    if not parent or parent.type ~= 'in' or not parent.keys then
+        return node
+    end
+    local isControlVar = false
+    for i = 1, #parent.keys do
+        if parent.keys[i] == source then
+            isControlVar = true
+            break
+        end
+    end
+    if not isControlVar then
+        return node
+    end
+
+    -- 依赖 LuaLS 未公开的细节，隔离异常以免波及正常诊断
+    local ok, applied = pcall(applyCallOperator, source, parent)
+    if ok and applied then
+        return vm.getNode(source)
+    end
+    return node
 end
 
 -- ============================================================================
--- 12. Hooks：LuaLS 插件入口与诊断挂载
+-- 11. Hooks：LuaLS 插件入口与诊断挂载
 -- ============================================================================
 
 ---[HOOK] 文本改写阶段
@@ -5108,10 +5030,13 @@ if ok_files and ok_define and ok_diag and ok_vm and ok_guide then
 end
 
 ---@class SimpleClassPlugin
-return {
+local export = {
     lexer = Lexer,
     doctype = DocType,
     doctags = DocTags,
     body = Body,
     syntax = Syntax,
+    patch = Patch
 }
+
+return export
