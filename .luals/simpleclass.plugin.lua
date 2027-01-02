@@ -15,6 +15,12 @@ local ok_define, define = prequire 'proto.define'
 local ok_diag,   diag   = prequire 'proto.diagnostic'
 local ok_config, config = prequire 'config'
 
+local CONTINUATION_SYMBOLS = {
+    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
+    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
+    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
+}
+
 ---@enum (key) metakey Lua 元表键名
 local OP_FROM_META = {
     __add = 'add', __sub = 'sub', __mul = 'mul', __div = 'div', __mod = 'mod',
@@ -25,13 +31,6 @@ local OP_FROM_META = {
     __newindex = '', __gc = '', __mode = '', __metatable = '', __name = '',
     __pairs = '', __ipairs = '', __close = '',
 }
-
-local CONTINUATION_SYMBOLS = {
-    ['.'] = true, ['['] = true, ['('] = true, [':'] = true, [','] = true,
-    ['+'] = true, ['-'] = true, ['*'] = true, ['/'] = true, ['%'] = true, ['^'] = true,
-    ['='] = true, ['~'] = true, ['<'] = true, ['>'] = true, ['&'] = true, ['|'] = true,
-}
-
 
 -- ============================================================================
 -- 0. 公共类型定义
@@ -50,13 +49,6 @@ local CONTINUATION_SYMBOLS = {
 ---@alias SimpleClassPlugin.FileStatus 'Any'|'Opened'|'None'
 ---@alias SimpleClassPlugin.DiagnosticCallback fun(diag: SimpleClassPlugin.Diagnostic)
 ---@alias SimpleClassPlugin.DiagnosticHandler fun(uri: string, callback: SimpleClassPlugin.DiagnosticCallback)
-
----词法扫描中需要在 C 层 string.find 匹配的特殊字符集合。
----@alias SimpleClassPlugin.CodePattern '["\'%[%-]'
----@alias SimpleClassPlugin.BracePattern '[{}"\'%[%-]'
----@alias SimpleClassPlugin.FieldPattern '[(){}%[%]"\'\n,;%-]'
----@alias SimpleClassPlugin.ParenPattern '[()"\'%[%-]'
----@alias SimpleClassPlugin.ArgPattern '[(){}%[%],"\'%-]'
 
 ---@class SimpleClassPlugin.Range
 ---@field start integer
@@ -310,7 +302,6 @@ end
 ---@param startPos integer
 ---@return integer?
 function Lexer.findBraceEnd(text, startPos)
-    ---@type SimpleClassPlugin.BracePattern
     local specials = '[{}"\'%[%-]'
     local depth = 0
     local i = startPos
@@ -342,21 +333,11 @@ function Lexer.findBraceEnd(text, startPos)
     return nil
 end
 
----@param body string
----@param pos integer
----@param n integer
----@return boolean
-function Lexer.isWordBoundary(body, pos, n)
-    if pos <= 1 or pos > n then return true end
-    local c = body:sub(pos, pos)
-    return not c:match('[%w_]')
-end
 
 ---@param body string
 ---@param start integer
 ---@return integer
 function Lexer.findFieldEnd(body, start)
-    ---@type SimpleClassPlugin.FieldPattern
     local specials = '[(){}%[%]"\'\n,;%-]'
     local n = #body
     local depth = 0
@@ -400,7 +381,6 @@ end
 ---@param open integer
 ---@return integer?
 function Lexer.findMatchingParen(text, open)
-    ---@type SimpleClassPlugin.ParenPattern
     local specials = '[()"\'%[%-]'
     local depth = 1
     local i = open + 1
@@ -452,7 +432,6 @@ end
 ---@param keyword string
 ---@return integer?
 function Lexer.findDslKeyword(text, from, keyword)
-    ---@type SimpleClassPlugin.CodePattern
     local codeSpecials = '["\'%[%-]'
     local n = #text
     local klen = #keyword
@@ -494,39 +473,6 @@ function Lexer.findDslKeyword(text, from, keyword)
     return nil
 end
 
----@param text string
----@param target integer
----@return boolean
-function Lexer.isCodePosition(text, target)
-    ---@type SimpleClassPlugin.CodePattern
-    local codeSpecials = '["\'%[%-]'
-    local i = 1
-    while i < target do
-        local pos = text:find(codeSpecials, i)
-        if not pos or pos >= target then return true end
-        local c = text:sub(pos, pos)
-        if c == '"' or c == "'" then
-            local e = Lexer.skipShortString(text, pos)
-            if e - 1 >= target then return false end
-            i = e
-        elseif c == '[' then
-            local e = Lexer.skipLongBracket(text, pos)
-            if e then
-                if e - 1 >= target then return false end
-                i = e
-            else
-                i = pos + 1
-            end
-        elseif text:sub(pos + 1, pos + 1) == '-' then
-            local e = Lexer.skipComment(text, pos)
-            if e - 1 >= target then return false end
-            i = e
-        else
-            i = pos + 1
-        end
-    end
-    return true
-end
 
 ---@param body string
 ---@param ci integer
@@ -1131,18 +1077,12 @@ function DocTags.normalizeOverloadLine(line, receiverName, receiverType, overloa
     return prefix .. normalized .. ')' .. (ret and ': ' .. ret or '')
 end
 
----@param spec SimpleClassPlugin.GenericSpec
----@return string
-function DocTags.genericSpecText(spec)
-    return spec.bound and (spec.name .. ': ' .. spec.bound) or spec.name
-end
-
 ---@param specs SimpleClassPlugin.GenericSpec[]?
 ---@return string
 function DocTags.genericSpecListText(specs)
     local parts = {}
     for _, spec in ipairs(specs or {}) do
-        parts[#parts + 1] = DocTags.genericSpecText(spec)
+        parts[#parts + 1] = spec.bound and (spec.name .. ': ' .. spec.bound) or spec.name
     end
     return table.concat(parts, ', ')
 end
@@ -1491,31 +1431,21 @@ function Body.findMatchingToken(tokens, openIdx, openChar, closeChar)
     return nil
 end
 
----@param tok SimpleClassPlugin.Token?
----@return string?
-function Body.blockKind(tok)
-    if tok and tok.kind == 'word' then
-        local v = tok.value
-        if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
-            return v
-        end
-    end
-    return nil
-end
-
 ---@param tokens SimpleClassPlugin.Token[]
 ---@param startIdx integer
 ---@return integer?
 function Body.findBlockEnd(tokens, startIdx)
-    local kind = Body.blockKind(tokens[startIdx])
-    if not kind then return nil end
-    local stack = { kind }
+    local tok1 = tokens[startIdx]
+    local blockStart = {['if'] = true, ['do'] = true, ['function'] = true, ['repeat'] = true}
+    if not tok1 or tok1.kind ~= 'word' or not blockStart[tok1.value] then return end
+
+    local stack = { tok1.value }
     local i = startIdx + 1
     while i <= #tokens do
         local tok = tokens[i]
         if tok.kind == 'word' then
             local v = tok.value
-            if v == 'if' or v == 'do' or v == 'function' or v == 'repeat' then
+            if blockStart[v] then
                 stack[#stack + 1] = v
             elseif v == 'end' then
                 if stack[#stack] ~= 'repeat' then
@@ -1820,7 +1750,6 @@ end
 ---@param close integer
 ---@return string[]
 function Body.splitCallArgs(body, open, close)
-    ---@type SimpleClassPlugin.ArgPattern
     local specials = '[(){}%[%],"\'%-]'
     local args = {}
     local round, curly, square = 0, 0, 0

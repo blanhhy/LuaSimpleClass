@@ -1,6 +1,5 @@
 local P = require 'luals.plugin'
 local Body = P.body
-local Lexer = P.lexer
 
 local function trimmed(list)
     local out = {}
@@ -9,10 +8,6 @@ local function trimmed(list)
 end
 
 assert(trimmed(Body.splitCallArgs('f(a, g(1, 2), "x,y")', 3, 19)) == 'a|g(1, 2)|"x,y"')
-
-assert(Lexer.isCodePosition('super()', 1))
-assert(not Lexer.isCodePosition('-- super()', 4))
-assert(not Lexer.isCodePosition('x = "super()"', 6))
 
 local calls = Body.collectSuperCalls('super(Child, self):init(1, 2)', 'init')
 assert(#calls == 1 and trimmed(calls[1]) == '1|2')
